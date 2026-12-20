@@ -73,8 +73,9 @@ function getTodayEcuadorKey(): string {
   return d.toISOString().split('T')[0];
 }
 
-function countDomingosOcurridosEnPeriodo(fechaInicio: string, fechaFin: string): number {
-  const todayKey = getTodayEcuadorKey();
+function countDomingosOcurridosEnPeriodo(fechaInicio: string, fechaFin: string, hasta?: string): number {
+  const hoy = getTodayEcuadorKey();
+  const todayKey = hasta && hasta < hoy ? hasta : hoy;
   const ini = fechaInicio.slice(0, 10);
   const fin = fechaFin.slice(0, 10);
 
@@ -107,6 +108,7 @@ export function calcDiasLaborados(
   fechaInicio: string,
   fechaFin: string,
   hasContract: boolean,
+  hasta?: string,
 ): { diasAsistencia: number; diasFeriado: number; diasLaborados: number } {
   const ini = fechaInicio.slice(0, 10);
   const fin = fechaFin.slice(0, 10);
@@ -138,7 +140,7 @@ export function calcDiasLaborados(
   // Solo se suman los domingos que YA han ocurrido hasta hoy en ese período,
   // y únicamente si el colaborador registra asistencias o feriados en el período:
   if (hasContract && (diasAsistencia > 0 || diasFeriado > 0)) {
-    const domingosOcurridos = countDomingosOcurridosEnPeriodo(fechaInicio, fechaFin);
+    const domingosOcurridos = countDomingosOcurridosEnPeriodo(fechaInicio, fechaFin, hasta);
     diasLaborados += domingosOcurridos;
   }
 

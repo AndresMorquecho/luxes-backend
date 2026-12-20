@@ -12,7 +12,12 @@ export function sueldoDiarioFromMensual(sueldoMensual: number): number {
 export function sueldoMensualFromDiario(sueldoDiario: number): number {
   const diario = Number(sueldoDiario) || 0;
   if (diario <= 0) return 0;
-  return roundMoney(diario * DIAS_SUELDO_MES);
+  const raw = diario * DIAS_SUELDO_MES;
+  // Recuperar sueldos enteros o de medio dólar cuando la tarifa diaria se redondeó.
+  for (const monthly of [Math.round(raw), Math.round(raw * 2) / 2]) {
+    if (Math.round(monthly / DIAS_SUELDO_MES * 100) / 100 === diario) return monthly;
+  }
+  return roundMoney(raw);
 }
 
 /** Mensual efectivo (corrige montos mensuales guardados en sueldo_diario, ej. 500). */

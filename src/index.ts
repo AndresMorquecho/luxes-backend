@@ -189,74 +189,6 @@ async function bootstrap() {
     console.error('[Bootstrap] Error al verificar tablas de rutinas:', error);
   }
 
-  // Corregir desfase de zona horaria (UTC vs America/Guayaquil) en registros de horas extras existentes (aprobadas y pendientes)
-  try {
-    const { prisma } = await import('./config/prismaClient.js');
-    const horasExtras = await prisma.horaExtra.findMany();
-    for (const he of horasExtras) {
-      let nuevoDetalle: string | null = null;
-
-      if (he.asistenciaFinId) {
-        const finAsistencia = await prisma.asistencia.findUnique({
-          where: { id: he.asistenciaFinId },
-        });
-        if (finAsistencia) {
-          const finHoraLocal = new Date(finAsistencia.fechaHora).toLocaleTimeString('es-EC', {
-            hour: '2-digit',
-            minute: '2-digit',
-            hour12: false,
-            timeZone: 'America/Guayaquil',
-          });
-          const inicioStr = he.detalleHorario ? he.detalleHorario.split('-')[0].trim() : '14:00';
-          nuevoDetalle = `${inicioStr} - ${finHoraLocal}`;
-        }
-      } else if (he.detalleHorario && /\d{1,2}:\d{2}\s*-\s*\d{1,2}:\d{2}/.test(he.detalleHorario)) {
-        // Si no tiene asistenciaFinId pero el detalleHorario tiene formato HH:MM - HH:MM
-        // Corregir si la hora de fin está en rango UTC (> 19)
-        const parts = he.detalleHorario.split('-').map((s) => s.trim());
-        const [endH, endM] = parts[1].split(':').map(Number);
-        if (endH >= 19) {
-          const fixedEndH = String(endH - 5).padStart(2, '0');
-          const fixedEndM = String(endM).padStart(2, '0');
-          nuevoDetalle = `${parts[0]} - ${fixedEndH}:${fixedEndM}`;
-        }
-      }
-
-      if (nuevoDetalle && nuevoDetalle !== he.detalleHorario) {
-        console.log(`[Bootstrap] Corrigiendo zona horaria en HoraExtra (${he.aprobacionEstado}) ${he.id}: '${he.detalleHorario}' -> '${nuevoDetalle}'`);
-        const horasRed = Math.round(Number(he.horas) * 2) / 2;
-        await prisma.horaExtra.update({
-          where: { id: he.id },
-          data: {
-            detalleHorario: nuevoDetalle,
-            descripcion: `Horas extras — ${nuevoDetalle} (${horasRed}h facturado)`,
-          },
-        });
-      }
-    }
-
-    // Corregir notificaciones con horarios con desfase UTC
-    const badNotifs = await prisma.notification.findMany({
-      where: { title: 'Horas extras por aprobar' },
-    });
-    for (const n of badNotifs) {
-      if (/- 2[0-3]:\d\d/.test(n.message)) {
-        const fixedMessage = n.message.replace(/- (2[0-3]):(\d\d)/g, (_match, h, m) => {
-          const localH = String(Number(h) - 5).padStart(2, '0');
-          return `- ${localH}:${m}`;
-        });
-        await prisma.notification.update({
-          where: { id: n.id },
-          data: { message: fixedMessage },
-        });
-      }
-    }
-  } catch (error) {
-    console.error('[Bootstrap] Error al corregir desfase de horas extras:', error);
-  }
-
-
-
   // Asegurar usuarios del sistema (activos + contraseña dev conocida) solo si la tabla está vacía
   try {
     const { prisma } = await import('./config/prismaClient.js');
@@ -429,7 +361,7 @@ async function bootstrap() {
   });
 
   app.get(['/health', '/api/health'], (_req, res) => {
-    res.json({ status: 'ok', service: 'luxes-backend', features: { safeEmployeeArchive: 2 } });
+    res.json({ status: 'ok', service: 'luxes-backend', features: { safeEmployeeArchive: 2, payrollReconciliation: 1 } });
   });
 
   // Archivos de proyecto (diseño / evidencias): público, sin JWT — <img> no envía Authorization

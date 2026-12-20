@@ -480,7 +480,22 @@ model HoraExtra {
   @@map("horas_extras")
 }
 
+model NominaBase {
+  nominaId           String         @id @map("nomina_id")
+  nomina             NominaRegistro @relation(fields: [nominaId], references: [id], onDelete: Restrict)
+  sueldoDiario       Decimal        @map("sueldo_diario") @db.Decimal(10, 2)
+  tieneContrato      Boolean        @map("tiene_contrato")
+  decimoTerceroValor Decimal?       @map("decimo_tercero_valor") @db.Decimal(10, 2)
+  decimoCuartoValor  Decimal?       @map("decimo_cuarto_valor") @db.Decimal(10, 2)
+  iessValor          Decimal?       @map("iess_valor") @db.Decimal(10, 2)
+  capturadaEn        DateTime       @default(now()) @map("capturada_en")
+  migrada            Boolean        @default(false)
+
+  @@map("nomina_bases")
+}
+
 model NominaRegistro {
+  baseSalarial   NominaBase?
   id             String   @id @default(uuid())
   empleadoId     String   @map("empleado_id")
   empleado       Empleado @relation(fields: [empleadoId], references: [id], onDelete: Cascade)

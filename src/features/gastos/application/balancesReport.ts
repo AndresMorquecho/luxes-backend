@@ -1,6 +1,10 @@
 import type { Prisma } from '@prisma/client';
 import { getEcuadorDateString } from '../../../shared/utils/dateOnly.js';
 import { type BalancePeriod, paymentInPeriod, paymentMonth, saleBalance, summarizeSurveys, roundMoney } from './balanceRules.js';
+import { calcularRol } from '../../nomina/application/payrollCalculation.js';
+import { leerRoles } from '../../nomina/application/payrollRead.js';
+import { payrollCash } from './payrollCash.js';
+
 const MONTHS = ['ENE','FEB','MAR','ABR','MAY','JUN','JUL','AGO','SEP','OCT','NOV','DIC'];
 
 // Read-only report: no scheduler, reconciliation, or mutations.
@@ -128,22 +132,17 @@ export async function getBalancesReportData(db: Prisma.TransactionClient, period
       }
 
       // --- 6. GASTOS (DEVENGADOS) Y EGRESOS (PAGOS REALES) POR CATEGORÍA, MES Y SEMANA ---
-      const allGastosGeneral = await db.gasto.findMany({
-        where: { fecha: period.calendar }
-      });
+      const { general: allGastosGeneral, manual, payrollPayments } = await payrollCash(db, period);
 
       const ocs = await db.ordenCompra.findMany({
         where: { fecha: period.calendar },
         include: { abonos: true, cuentaPorPagar: true }
       });
 
-      const nominas = await db.nominaRegistro.findMany({
-        where: { fechaFin: period.calendar },
-        include: { empleado: true }
-      });
+      const nominas = await leerRoles(db, { fechaFin: period.calendar });
 
       const gastosPorTipo: Record<string, number> = {
-        'Nómina': 0,          // Costo laboral total (neto empleado + IESS patronal)
+        'Nómina': 0,          // Neto del rol por fecha de cierre de la quincena
         'Compras (OC)': 0,
         'Vehículos': 0,
         'Redes y Programas': 0,
@@ -165,37 +164,24 @@ export async function getBalancesReportData(db: Prisma.TransactionClient, period
       const nominaPorRol: Record<string, number> = {};
       let totalIess = 0;
 
+      let abonadoRol = 0, abonadoFueraPeriodo = 0, pendiente = 0, excedente = 0;
       for (const n of nominas) {
-        if (Number(n.diasLaborados) <= 0) continue;
+        const cp = calcularRol(n);
+        const costoLaboral = cp.netoRecibir;
+        gastosPorTipo['Nómina'] = roundMoney(gastosPorTipo['Nómina'] + costoLaboral);
+        totalIess = roundMoney(totalIess + cp.iess);
+        abonadoRol = roundMoney(abonadoRol + cp.totalAbonado);
+        pendiente = roundMoney(pendiente + cp.pendiente);
+        excedente = roundMoney(excedente + cp.excedente);
+        for (const a of cp.abonos) {
+          if (getEcuadorDateString(a.fecha) && !paymentInPeriod(a.fecha, period))
+            abonadoFueraPeriodo = roundMoney(abonadoFueraPeriodo + a.monto);
+        }
+        if (costoLaboral !== 0) {
+          const role = cp.nombreEmpleado;
+          nominaPorRol[role] = roundMoney((nominaPorRol[role] || 0) + costoLaboral);
+        }
 
-        let ingVal = 0;
-        let egrVal = 0;
-        let iessVal = 0;
-        try {
-          const ingObj: any = n.ingresos ? (typeof n.ingresos === 'string' ? JSON.parse(n.ingresos) : n.ingresos) : {};
-          const egrObj: any = n.egresos ? (typeof n.egresos === 'string' ? JSON.parse(n.egresos) : n.egresos) : {};
-
-          // Salario base = sueldoDiario del empleado × días laborados (no está en el JSON ingresos)
-          const salarioBase = Number(n.empleado?.sueldoDiario || 0) * Number(n.diasLaborados);
-          const ingExtras = Object.values(ingObj).reduce((sum: number, v: any) => sum + (typeof v === 'number' ? v : (typeof v === 'string' ? Number(v) || 0 : 0)), 0) as number;
-          ingVal = salarioBase + ingExtras;
-
-          egrVal = Object.values(egrObj).reduce((sum: number, v: any) => sum + (typeof v === 'number' ? v : (typeof v === 'string' ? Number(v) || 0 : 0)), 0) as number;
-          iessVal = Number(egrObj.iess) || 0;
-        } catch {}
-
-        // costoLaboral = neto pagado al empleado (min 0) + IESS patronal retenido
-        const neto = ingVal - egrVal;
-        const netoPositivo = Math.max(0, neto);
-        const costoLaboral = netoPositivo + iessVal;
-        gastosPorTipo['Nómina'] += costoLaboral;
-        // IESS no se agrega como categoría separada (ya está incluido en costoLaboral → Nómina)
-        totalIess += iessVal;
-
-        const role = (n.empleado as any)?.nombre || 'Sin nombre';
-        nominaPorRol[role] = (nominaPorRol[role] || 0) + costoLaboral;
-
-        // Use fechaFin (period end = pay date) so the expense lands in the week it was actually paid
         const f = new Date(n.fechaFin);
         // Use UTC month to avoid timezone shift with @db.Date fields stored as midnight UTC
         const MONTHS_UTC = ['ENE','FEB','MAR','ABR','MAY','JUN','JUL','AGO','SEP','OCT','NOV','DIC'];
@@ -228,9 +214,9 @@ export async function getBalancesReportData(db: Prisma.TransactionClient, period
         else gastosPorSemana['Semana 5'] += Number(oc.total);
       }
 
-      for (const g of allGastosGeneral) {
+      for (const g of [...allGastosGeneral, ...manual]) {
         const cat = (g.categoria || '').toLowerCase();
-        let targetCat = 'Varios';
+        let targetCat = manual.includes(g) ? 'Otros gastos de personal' : 'Varios';
         if (cat === 'vehiculos') targetCat = 'Vehículos';
         else if (cat === 'redes_y_programas') targetCat = 'Redes y Programas';
         else if (cat === 'servicios') targetCat = 'Servicios Básicos';
@@ -268,18 +254,9 @@ export async function getBalancesReportData(db: Prisma.TransactionClient, period
         'Otros Egresos': allGastosGeneral.filter(g => !['vehiculos', 'redes_y_programas'].includes(g.categoria || '')).reduce((sum, g) => sum + Number(g.monto), 0)
       };
 
-      const payrollRows = await db.nominaRegistro.findMany({ select: { abonos: true } });
-      const payrollPayments: { fecha: string; monto: number }[] = [];
-      for (const n of payrollRows) {
-        try {
-          const rows = typeof n.abonos === 'string' ? JSON.parse(n.abonos) : n.abonos;
-          if (!Array.isArray(rows)) continue;
-          for (const ab of rows) {
-            if (ab.fecha && Number.isFinite(Number(ab.monto)) && paymentInPeriod(ab.fecha, period)) payrollPayments.push({fecha:ab.fecha,monto:Number(ab.monto)});
-          }
-        } catch { /* Invalid payment records are not assigned to an invented date. */ }
-      }
-      egresosPorTipo['Nómina y Anticipos'] += payrollPayments.reduce((s,p)=>s+p.monto,0);
+      const anticipos = roundMoney(egresosPorTipo['Nómina y Anticipos']);
+      const pagosPeriodo = roundMoney(payrollPayments.reduce((s, p) => s + p.monto, 0));
+      egresosPorTipo['Nómina y Anticipos'] = roundMoney(anticipos + pagosPeriodo);
 
       // --- 7. COMPARATIVOS MENSUALES (HISTÓRICO) ---
       const ingresosPorMes: Record<string, number> = {};
@@ -379,7 +356,7 @@ export async function getBalancesReportData(db: Prisma.TransactionClient, period
           },
           nomina: {
             porRol: nominaPorRol,
-            iessTotal: totalIess
+            iessTotal: totalIess, abonadoRol, abonadoFueraPeriodo, pendiente, excedente, pagosPeriodo, anticipos
           },
           cuentasPorPagar: monthsList.reduce((acc: any, m) => {
             acc[m] = ctasPorPagarPorMes[m] || { total: 0, pagado: 0, pendiente: 0 };

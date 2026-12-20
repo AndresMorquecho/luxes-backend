@@ -5,23 +5,13 @@ import path from 'path';
 import { prisma } from '../../../../../config/prismaClient.js';
 import { safeUnlinkFile } from '../../../../../shared/utils/pathSafetyHelper.js';
 import { assertActiveEmployees } from '../../../../../shared/services/activeAssignments.js';
-import {
-  calcSueldoBrutoQuincena,
-  sueldoDiarioEnQuincena,
-  sueldoQuincenaBase,
-  sueldoMensualEfectivo,
-} from '../../../../../shared/utils/sueldoHelpers.js';
+import { calcularRol, money, permisoUSD, presentarRol, type PayrollRow } from '../../../application/payrollCalculation.js';
+import { abrirQuincenaActual, leerRoles } from '../../../application/payrollRead.js';
 import {
   calcDiasLaborables,
-  calcDiasLaborados,
   normalizeFeriados,
-  iterDatesInPeriod,
-  isDiaLaboralSemana,
-  feriadosEnPeriodo,
 } from '../../../../../shared/utils/nominaPeriodoHelpers.js';
 import {
-  computeDecimosProvisions,
-  ingresosGravadosPeriodo,
   loadSbuVigente,
 } from '../../../../../shared/utils/decimosEcuadorHelpers.js';
 
@@ -31,22 +21,6 @@ const toDateOnly = (value: string | Date): Date => {
 };
 
 const formatDateOnly = (value: Date): string => value.toISOString().split('T')[0];
-
-/**
- * Calculates the fine/discount amount for a nomina record.
- * `permisoHoras` now stores the accumulated fine in USD directly (from the new QR fine schedule).
- * Legacy records that used the hours × $2.50 formula will still be stored as hours ≥ 0.5 increments;
- * we detect them by checking if the value is a multiple of 0.5 AND small (≤ 8 h = 24 h of work).
- * For new records, the value is already in $, so we return it as-is.
- *
- * NOTE: the frontend's NominaMesTab now sets permisoHoras = sum(multaDolares) directly.
- * This function simply returns the value unchanged for those records.
- */
-function calcularValorDescuento(permisoHoras: number): number {
-  // permisoHoras is now stored as direct USD value from the fine schedule.
-  return Number(permisoHoras || 0);
-}
-
 
 async function loadPeriodoFeriados(fInicio: Date, fFin: Date): Promise<ReturnType<typeof normalizeFeriados>> {
   try {
@@ -392,334 +366,9 @@ export class NominaController {
 
       const fInicio = new Date(String(fechaInicio));
       const fFin = new Date(String(fechaFin));
-      const fInicioStr = String(fechaInicio).slice(0, 10);
-      const fFinStr = String(fechaFin).slice(0, 10);
-
-      const feriados = await loadPeriodoFeriados(fInicio, fFin);
-      const diasLaborablesPeriodo = calcDiasLaborables(fInicioStr, fFinStr, feriados);
-
-      let records = await prisma.nominaRegistro.findMany({
-        where: {
-          fechaInicio: fInicio,
-          fechaFin: fFin
-        }
-      });
-
-      const empleados = await prisma.empleado.findMany();
-      const empleadoIds = empleados.map(e => e.id);
-      const diffDias = diasLaborablesPeriodo;
-      const sbuVigente = await loadSbuVigente(prisma as any);
-      const year = fFinStr.slice(0, 4);
-
-      const nominasAnioBatch = await prisma.nominaRegistro.findMany({
-        where: {
-          empleadoId: { in: empleadoIds },
-          fechaFin: { gte: new Date(`${year}-01-01`), lte: fFin },
-        },
-        orderBy: [{ empleadoId: 'asc' }, { fechaFin: 'asc' }],
-      });
-
-      const nominasAnioByEmp = new Map<string, typeof nominasAnioBatch>();
-      for (const n of nominasAnioBatch) {
-        if (!nominasAnioByEmp.has(n.empleadoId)) nominasAnioByEmp.set(n.empleadoId, []);
-        nominasAnioByEmp.get(n.empleadoId)!.push(n);
-      }
-
-      // fFin = start of last day in UTC (e.g. 2026-07-15T00:00:00Z)
-      // Marks on the last day can be up to 2026-07-16T04:59:59Z (23:59 Ecuador UTC-5)
-      // Add 29 hours to safely include all marks on the last quincena day
-      const fFinEnd = new Date(fFin.getTime() + 29 * 60 * 60 * 1000);
-
-      // Pre-fetch related records in batch to avoid N+1 queries
-      const asistenciasBatch = await prisma.asistencia.findMany({
-        where: {
-          empleadoId: { in: empleadoIds },
-          fechaHora: { gte: fInicio, lte: fFinEnd }
-        },
-        select: {
-          empleadoId: true,
-          fechaHora: true,
-          tipo: true,
-        }
-      });
-
-
-      const horasExtrasBatch = await prisma.horaExtra.findMany({
-        where: {
-          colaboradorId: { in: empleadoIds },
-          fecha: { gte: fInicio, lte: fFin }
-        }
-      });
-
-      const ingresosBatch = await prisma.ingresoDetalle.findMany({
-        where: {
-          empleadoId: { in: empleadoIds },
-          fecha: { gte: fInicio, lte: fFin }
-        }
-      });
-
-      const egresosBatch = await prisma.egreso.findMany({
-        where: {
-          empleadoId: { in: empleadoIds },
-          fecha: { gte: fInicio, lte: fFin }
-        }
-      });
-
-      // Group records by employee ID for O(1) retrieval
-      const asistenciasByEmpleado = new Map<string, { fechaHora: Date; tipo: string }[]>();
-      for (const a of asistenciasBatch) {
-        if (!asistenciasByEmpleado.has(a.empleadoId)) {
-          asistenciasByEmpleado.set(a.empleadoId, []);
-        }
-        asistenciasByEmpleado.get(a.empleadoId)!.push({
-          fechaHora: a.fechaHora,
-          tipo: a.tipo,
-        });
-      }
-
-      const horasExtrasByEmpleado = new Map<string, typeof horasExtrasBatch>();
-      for (const h of horasExtrasBatch) {
-        if (!horasExtrasByEmpleado.has(h.colaboradorId)) {
-          horasExtrasByEmpleado.set(h.colaboradorId, []);
-        }
-        horasExtrasByEmpleado.get(h.colaboradorId)!.push(h);
-      }
-
-      const ingresosByEmpleado = new Map<string, typeof ingresosBatch>();
-      for (const i of ingresosBatch) {
-        if (!ingresosByEmpleado.has(i.empleadoId)) {
-          ingresosByEmpleado.set(i.empleadoId, []);
-        }
-        ingresosByEmpleado.get(i.empleadoId)!.push(i);
-      }
-
-      const egresosByEmpleado = new Map<string, typeof egresosBatch>();
-      for (const e of egresosBatch) {
-        if (!egresosByEmpleado.has(e.empleadoId)) {
-          egresosByEmpleado.set(e.empleadoId, []);
-        }
-        egresosByEmpleado.get(e.empleadoId)!.push(e);
-      }
-
-      const recordsMap = new Map(records.map(r => [r.empleadoId, r]));
-      const transactionOperations = [];
-      const userIndexInTransaction = new Map<string, number>();
-
-      const lunSatPeriodo = iterDatesInPeriod(fInicioStr, fFinStr).filter(isDiaLaboralSemana).length;
-      const feriadosLunSat = feriadosEnPeriodo(feriados, fInicioStr, fFinStr).filter((f) => isDiaLaboralSemana(f.fecha)).length;
-      const diasLaborablesEventual = Math.max(0, lunSatPeriodo - feriadosLunSat);
-
-      for (const emp of empleados) {
-        // Archived payroll is historical: a GET must neither generate nor recalculate it.
-        if (emp.archivedAt) continue;
-        const empAsistencias = asistenciasByEmpleado.get(emp.id) || [];
-        const isFijo = emp.tieneContrato !== false;
-
-        // 1. Días Laborables
-        const diasLaborables = isFijo ? 15 : diasLaborablesEventual;
-
-        // 2. Sueldo mensual y quincenal
-        const sueldoMensual = sueldoMensualEfectivo(Number(emp.sueldoDiario));
-        const sueldoQuincenaBase = sueldoMensual / 2;
-        const sueldoDiario = sueldoDiarioEnQuincena(Number(emp.sueldoDiario), diasLaborables);
-
-        // 3. Días Trabajados (Reales)
-        const { diasAsistencia, diasFeriado, diasLaborados: originalDiasLaborados } = calcDiasLaborados(
-          empAsistencias,
-          feriados,
-          fInicioStr,
-          fFinStr,
-          isFijo,
-        );
-        const diasTrabajadosReales = isFijo ? originalDiasLaborados : diasAsistencia;
-
-        // 4. Bruto total de días
-        const totalBruto = Math.round(sueldoDiario * diasTrabajadosReales * 100) / 100;
-
-        // 5. Permisos
-        const existing = recordsMap.get(emp.id);
-        const existingEgresos = existing ? (typeof existing.egresos === 'string' ? JSON.parse(existing.egresos as string) : ((existing.egresos as any) || {})) : {};
-        const permisosDetalleArr: any[] = Array.isArray(existingEgresos.permisosDetalle) ? existingEgresos.permisosDetalle : [];
-
-        // Fuente de verdad: recalcular desde permisosDetalle si existen registros activos
-        const permisoHorasFromDetail = permisosDetalleArr.length > 0
-          ? Math.round(permisosDetalleArr
-              .filter((r: any) => !r.eliminado)
-              .reduce((s: number, r: any) => {
-                if (r.multaDolares !== undefined) return s + Number(r.multaDolares);
-                const h = Number(r.horas || 0);
-                return s + Math.floor(h) * 2.50 + ((h % 1) >= 0.499 ? 1.50 : 0);
-              }, 0) * 100) / 100
-          : null;
-
-        const permisoHorasDB = existing ? Number(existing.permisoHoras) : 0;
-        const permisoHoras = permisoHorasFromDetail !== null ? permisoHorasFromDetail : permisoHorasDB;
-        const valorPermisoHoras = calcularValorDescuento(permisoHoras);
-
-        // 6. Décimos
-        let decimoCuartoQuincenal = 0;
-        let decimoTerceroQuincenal = 0;
-        if (isFijo) {
-          const dec4Val = (emp as any).decimoCuartoValor !== null && (emp as any).decimoCuartoValor !== undefined
-            ? Number((emp as any).decimoCuartoValor)
-            : 40.16;
-          decimoCuartoQuincenal = Math.round((dec4Val / 2) * 100) / 100;
-
-          const dec3Val = (emp as any).decimoTerceroValor !== null && (emp as any).decimoTerceroValor !== undefined
-            ? Number((emp as any).decimoTerceroValor)
-            : (sueldoMensual / 12);
-          decimoTerceroQuincenal = Math.round((dec3Val / 2) * 100) / 100;
-        }
-
-        // 7. IESS
-        let iessVal = 0;
-        if (isFijo) {
-          const iessConfig = (emp as any).iessValor !== null && (emp as any).iessValor !== undefined
-            ? Number((emp as any).iessValor)
-            : (sueldoMensual * 0.0945);
-          iessVal = Math.round((iessConfig / 2) * 100) / 100;
-        }
-
-        // 8. Custom Egresos/Ingresos sum
-        const empHorasExtras = (horasExtrasByEmpleado.get(emp.id) || []).filter(
-          (h) => h.aprobacionEstado === 'APROBADA',
-        );
-        const horasExtrasSum = empHorasExtras.reduce((s, h) => s + Number(h.total), 0);
-
-        const empIngresos = ingresosByEmpleado.get(emp.id) || [];
-        let trabEmpSum = 0;
-        let otrosIngresosSum = 0;
-        for (const i of empIngresos) {
-          const mVal = Number(i.monto);
-          if (i.tipo === 'TRAB_EMP') trabEmpSum += mVal;
-          else if (i.tipo === 'OTROS') otrosIngresosSum += mVal;
-        }
-
-        const empEgresos = egresosByEmpleado.get(emp.id) || [];
-        let anticiposSum = 0;
-        let multasSum = 0;
-        let otrosSum = 0;
-
-        for (const e of empEgresos) {
-          const mVal = Number(e.monto);
-          if (e.tipo === 'ANTICIPO') anticiposSum += mVal;
-          else if (e.tipo === 'MULTA') multasSum += mVal;
-          else if (e.tipo === 'OTROS') otrosSum += mVal;
-        }
-
-        // 9. Armar JSONs
-        const defaultIngresos = {
-          decimoTercero: decimoTerceroQuincenal,
-          decimoCuarto: decimoCuartoQuincenal,
-          horasExtras: horasExtrasSum,
-          trabajosEnEmpresa: trabEmpSum,
-          otrosIngresos: otrosIngresosSum,
-          fondosReserva: 0,
-        };
-
-        const defaultEgresos = {
-          iess: iessVal,
-          extensionConyuge: 0,
-          prestamoQuirografario: 0,
-          anticipos: anticiposSum,
-          dctoHorasNoLaboradas: valorPermisoHoras,
-          multas: multasSum,
-          dctoFiesta: 0,
-          dctoHerramientas: 0,
-          dctoGenerico: otrosSum,
-        };
-
-        if (!existing) {
-          userIndexInTransaction.set(emp.id, transactionOperations.length);
-          transactionOperations.push(
-            prisma.nominaRegistro.create({
-              data: {
-                empleadoId: emp.id,
-                fechaInicio: fInicio,
-                fechaFin: fFin,
-                diasLaborables: diasLaborables,
-                diasLaborados: diasTrabajadosReales,
-                permisoHoras: 0,
-                ingresos: defaultIngresos,
-                egresos: defaultEgresos,
-                abonos: [],
-                estado: "PENDIENTE"
-              }
-            })
-          );
-        } else {
-          if (existing.estado === "PENDIENTE" || existing.estado === "ABONO_PARCIAL") {
-            const currentIngresos = typeof existing.ingresos === 'string' ? JSON.parse(existing.ingresos as string) : ((existing.ingresos as any) || {});
-            const currentEgresos = existingEgresos; // already safely parsed above (preserves permisosDetalle)
-
-            const updatedIngresos = {
-              ...currentIngresos,
-              decimoTercero: decimoTerceroQuincenal,
-              decimoCuarto: decimoCuartoQuincenal,
-              horasExtras: horasExtrasSum,
-              trabajosEnEmpresa: trabEmpSum,
-              otrosIngresos: otrosIngresosSum,
-            };
-
-            const updatedEgresos = {
-              ...currentEgresos,
-              iess: iessVal,
-              anticipos: anticiposSum,
-              dctoHorasNoLaboradas: valorPermisoHoras,
-              multas: multasSum,
-              dctoGenerico: otrosSum,
-            };
-
-            userIndexInTransaction.set(emp.id, transactionOperations.length);
-            transactionOperations.push(
-              prisma.nominaRegistro.update({
-                where: { id: existing.id },
-                data: {
-                  diasLaborados: diasTrabajadosReales,   // calculado de asistencias reales (incluye SALIDA_PERMISO)
-                  diasLaborables: diasLaborables,
-                  permisoHoras: permisoHoras,            // auto-heal: recalculated from permisosDetalle
-                  ingresos: updatedIngresos,
-                  egresos: updatedEgresos,
-                }
-              })
-            );
-          }
-        }
-
-      }
-
-      // Execute all write operations in a single atomic database transaction
-      let transactionResults: any[] = [];
-      if (transactionOperations.length > 0) {
-        transactionResults = await prisma.$transaction(transactionOperations);
-      }
-
-      const updatedRecords = [];
-      for (const emp of empleados) {
-        const existing = recordsMap.get(emp.id);
-        const txIndex = userIndexInTransaction.get(emp.id);
-        if (txIndex !== undefined) {
-          updatedRecords.push(transactionResults[txIndex]);
-        } else {
-          if (existing) updatedRecords.push(existing);
-        }
-      }
-      records = updatedRecords;
-
-      // Convert decimal/Json fields to clean JS representation
-      const formatted = records.map(r => ({
-        id: r.id,
-        empleadoId: r.empleadoId,
-        fechaInicio: r.fechaInicio.toISOString().split('T')[0],
-        fechaFin: r.fechaFin.toISOString().split('T')[0],
-        diasLaborables: Number(r.diasLaborables),
-        diasLaborados: Number(r.diasLaborados),
-        permisoHoras: Number(r.permisoHoras),
-        ingresos: r.ingresos || {},
-        egresos: r.egresos || {},
-        abonos: r.abonos || [],
-        estado: r.estado || 'PENDIENTE'
-      }));
+      await abrirQuincenaActual(prisma, fInicio, fFin);
+      const records = await leerRoles(prisma, { fechaInicio: fInicio, fechaFin: fFin });
+      const formatted = records.map(presentarRol);
 
       return res.status(200).json({
         success: true,
@@ -893,6 +542,9 @@ export class NominaController {
           }
         }
       });
+      if (oldNomina && !Array.isArray(data.abonos)) {
+        return res.status(400).json({ success: false, error: { code: 'ABONOS_REQUIRED', message: 'Falta la lista de abonos del rol.' } });
+      }
       const oldAbonos = (oldNomina && Array.isArray(oldNomina.abonos))
         ? (oldNomina.abonos as any[])
         : [];
@@ -1063,16 +715,7 @@ export class NominaController {
       // 5. Upsert de la nómina con los abonos sincronizados
       // Recalculate permisoHoras and dctoHorasNoLaboradas from permisosDetalle to keep DB consistent
       const egresosFromBody = data.egresos || {};
-      const detalleList: any[] = Array.isArray(egresosFromBody.permisosDetalle) ? egresosFromBody.permisosDetalle : [];
-      const recalcPermisoHoras = detalleList.length > 0
-        ? Math.round(detalleList
-            .filter((r: any) => !r.eliminado)
-            .reduce((s: number, r: any) => {
-              if (r.multaDolares !== undefined) return s + Number(r.multaDolares);
-              const h = Number(r.horas || 0);
-              return s + Math.floor(h) * 2.50 + ((h % 1) >= 0.499 ? 1.50 : 0);
-            }, 0) * 100) / 100
-        : Number(data.permisoHoras || 0);
+      const recalcPermisoHoras = permisoUSD(egresosFromBody.permisosDetalle, data.permisoHoras);
 
       const egresosToSave = {
         ...egresosFromBody,
@@ -1110,22 +753,8 @@ export class NominaController {
         }
       });
 
-      return res.status(200).json({
-        success: true,
-        data: {
-          id: updated.id,
-          empleadoId: updated.empleadoId,
-          fechaInicio: updated.fechaInicio.toISOString().split('T')[0],
-          fechaFin: updated.fechaFin.toISOString().split('T')[0],
-          diasLaborables: Number(updated.diasLaborables),
-          diasLaborados: Number(updated.diasLaborados),
-          permisoHoras: Number(updated.permisoHoras),
-          ingresos: updated.ingresos || {},
-          egresos: updated.egresos || {},
-          abonos: updated.abonos || [],
-          estado: updated.estado || 'PENDIENTE'
-        }
-      });
+      const [rol] = await leerRoles(prisma, { id: updated.id });
+      return res.status(200).json({ success: true, data: presentarRol(rol) });
     } catch (error) {
       console.error('[nomina/savePayroll]', error);
       return res.status(500).json({
@@ -1610,25 +1239,14 @@ export class NominaController {
       const mVal = Number(month);
 
       // Calcular fechas para Q1 (01 al 15)
-      const q1Inicio = new Date(yVal, mVal - 1, 1);
-      const q1Fin = new Date(yVal, mVal - 1, 15);
-
-      // Calcular fechas para Q2 (16 al fin de mes)
-      const q2Inicio = new Date(yVal, mVal - 1, 16);
-      const q2Fin = new Date(yVal, mVal, 0); // último día del mes
-
-      // Obtener colaboradores
-      const empleados = await prisma.empleado.findMany({
-        orderBy: { nombre: 'asc' }
-      });
-
-      // Obtener nóminas del período Q1 y Q2
-      const nominasQ1 = await prisma.nominaRegistro.findMany({
-        where: { fechaInicio: q1Inicio, fechaFin: q1Fin }
-      });
-      const nominasQ2 = await prisma.nominaRegistro.findMany({
-        where: { fechaInicio: q2Inicio, fechaFin: q2Fin }
-      });
+      const q1Inicio = new Date(Date.UTC(yVal, mVal - 1, 1));
+      const q1Fin = new Date(Date.UTC(yVal, mVal - 1, 15));
+      const q2Inicio = new Date(Date.UTC(yVal, mVal - 1, 16));
+      const q2Fin = new Date(Date.UTC(yVal, mVal, 0));
+      const [nominasQ1, nominasQ2] = await Promise.all([
+        leerRoles(prisma, { fechaInicio: q1Inicio, fechaFin: q1Fin }),
+        leerRoles(prisma, { fechaInicio: q2Inicio, fechaFin: q2Fin }),
+      ]);
 
       // Obtener todos los detalles de horas extras, ingresos, egresos del mes
       const detailedHorasExtras = await prisma.horaExtra.findMany({
@@ -1648,67 +1266,19 @@ export class NominaController {
         orderBy: { fecha: 'asc' }
       });
 
-      // Helper para calcular la nómina a nivel de objeto para el Excel
-      const mapNominaRow = (emp: any, rawNomina: any, quincenaNum: number, fInicio: Date, fFin: Date) => {
-        const hasContract = emp.tieneContrato !== false;
-        const diasLab = rawNomina ? Number(rawNomina.diasLaborables) : calcDiasLaborables(
-          fInicio.toISOString().slice(0, 10),
-          fFin.toISOString().slice(0, 10),
-        );
-        const sueldo = sueldoDiarioEnQuincena(Number(emp.sueldoDiario), diasLab);
-        
-        const diasT = rawNomina ? Number(rawNomina.diasLaborados) : 0;
-        const totalB = rawNomina
-          ? calcSueldoBrutoQuincena(Number(emp.sueldoDiario), diasT, diasLab)
-          : 0;
-        // Décimo cuarto: abono manual que puede registrarse en cualquier quincena. Se usa el
-        // valor guardado en la nómina (más abajo); por defecto 0 si no se ha abonado nada.
-        const decimoCuartoVal = 0;
-        const decimoTerceroVal = hasContract ? Math.round((totalB / 12) * 100) / 100 : 0;
-        const iessVal = hasContract ? Math.round((totalB * 0.0945) * 100) / 100 : 0;
-
-        const he = rawNomina?.ingresos?.horasExtras ? Number(rawNomina.ingresos.horasExtras) : 0;
-        const te = rawNomina?.ingresos?.trabajosEnEmpresa ? Number(rawNomina.ingresos.trabajosEnEmpresa) : 0;
-        const fr = rawNomina?.ingresos?.fondosReserva ? Number(rawNomina.ingresos.fondosReserva) : 0;
-        const otrosI = rawNomina?.ingresos?.otrosIngresos ? Number(rawNomina.ingresos.otrosIngresos) : 0;
-        
-        const d3 = rawNomina?.ingresos?.decimoTercero ? Number(rawNomina.ingresos.decimoTercero) : decimoTerceroVal;
-        const d4 = rawNomina?.ingresos?.decimoCuarto ? Number(rawNomina.ingresos.decimoCuarto) : decimoCuartoVal;
-        
-        const iess = rawNomina?.egresos?.iess ? Number(rawNomina.egresos.iess) : iessVal;
-        const ant = rawNomina?.egresos?.anticipos ? Number(rawNomina.egresos.anticipos) : 0;
-        const multas = rawNomina?.egresos?.multas ? Number(rawNomina.egresos.multas) : 0;
-        const otrosE = rawNomina?.egresos?.dctoGenerico ? Number(rawNomina.egresos.dctoGenerico) : 0;
-        const extConyuge = rawNomina?.egresos?.extensionConyuge ? Number(rawNomina.egresos.extensionConyuge) : 0;
-        const quirografario = rawNomina?.egresos?.prestamoQuirografario ? Number(rawNomina.egresos.prestamoQuirografario) : 0;
-        const dctoHoras = rawNomina?.egresos?.dctoHorasNoLaboradas ? Number(rawNomina.egresos.dctoHorasNoLaboradas) : 0;
-        const dctoFiesta = rawNomina?.egresos?.dctoFiesta ? Number(rawNomina.egresos.dctoFiesta) : 0;
-        const dctoHerramientas = rawNomina?.egresos?.dctoHerramientas ? Number(rawNomina.egresos.dctoHerramientas) : 0;
-
-        const sumaIngresos = d3 + d4 + he + te + otrosI + fr;
-        const sumaEgresos = iess + ant + multas + otrosE + extConyuge + quirografario + dctoHoras + dctoFiesta + dctoHerramientas;
-        
-        const netoRecibir = (totalB + sumaIngresos) - sumaEgresos;
-        const totalAbonado = rawNomina?.abonos ? rawNomina.abonos.reduce((sum: number, ab: any) => sum + Number(ab.monto), 0) : 0;
-        const pendiente = Math.max(0, netoRecibir - totalAbonado);
-
+      const mapNominaRow = (raw: PayrollRow) => {
+        const cp = calcularRol(raw);
+        const permisos = money(cp.totalBruto - cp.subtotalDias);
         return {
-          nombre: emp.nombre,
-          contrato: hasContract ? 'CONTRATO' : 'POR ASIS',
-          diario: sueldo,
-          diasT,
-          sueldoB: totalB,
-          ingresosVar: he + te + otrosI,
-          decimo3: d3,
-          decimo4: d4,
-          fRes: fr,
-          totalIngresos: sumaIngresos,
-          iess,
-          egresosVarios: ant + multas + otrosE,
-          totalEgresos: sumaEgresos,
-          neto: netoRecibir,
-          pagado: totalAbonado,
-          pendiente
+          nombre: cp.nombreEmpleado, contrato: cp.isFijo ? 'CONTRATO' : 'POR ASIS',
+          diario: cp.sueldoDiario, diasT: cp.diasLaborados, sueldoB: cp.totalBruto,
+          ingresosVar: money(cp.sumaIngresos - cp.ingresos.fondosReserva),
+          decimo3: cp.decimoTercero, decimo4: cp.decimoCuarto, fRes: cp.ingresos.fondosReserva,
+          totalIngresos: money(cp.sumaIngresos + cp.decimoTercero + cp.decimoCuarto),
+          iess: cp.iess, egresosVarios: money(cp.sumaEgresos + permisos),
+          totalEgresos: money(cp.sumaEgresos + permisos + cp.iess),
+          neto: cp.netoRecibir, pagado: cp.totalAbonado, pendiente: cp.pendiente,
+          estado: cp.estadoPago.replace('_', ' '),
         };
       };
 
@@ -1724,7 +1294,7 @@ export class NominaController {
       const mesName = mesesNombres[mVal - 1];
 
       // Función para agregar una hoja de quincena
-      const addQuincenaSheet = (sheetName: string, titleLabel: string, nominasList: any[], quincenaNum: number, fInicio: Date, fFin: Date) => {
+      const addQuincenaSheet = (sheetName: string, titleLabel: string, nominasList: PayrollRow[]) => {
         const sheet = workbook.addWorksheet(sheetName);
         sheet.views = [{ showGridLines: true }];
 
@@ -1792,9 +1362,12 @@ export class NominaController {
         applyHeaderStyles(4, 'FF2F5597', 'FFFFFFFF');
 
         let currentRowIndex = 5;
-        const dataRows = empleados.filter(emp => !emp.archivedAt || req.query.incluirBajas === 'true' || (emp.fechaBaja && fFin < emp.fechaBaja)).map((emp, index) => {
-          const raw = nominasList.find(n => n.empleadoId === emp.id);
-          const mapped = mapNominaRow(emp, raw, quincenaNum, fInicio, fFin);
+        const dataRows = nominasList.sort((a, b) => a.empleado.nombre.localeCompare(b.empleado.nombre))
+          .filter(n => !n.empleado.archivedAt || req.query.incluirBajas === 'true' ||
+            (n.empleado.fechaBaja && n.fechaFin < n.empleado.fechaBaja) ||
+            calcularRol(n).netoRecibir !== 0 || calcularRol(n).totalAbonado !== 0)
+          .map((raw, index) => {
+          const mapped = mapNominaRow(raw);
           return [
             index + 1,
             mapped.nombre,
@@ -1813,7 +1386,7 @@ export class NominaController {
             mapped.neto,
             mapped.pagado,
             mapped.pendiente,
-            mapped.pendiente <= 0.01 ? 'PAGADO' : mapped.pagado > 0 ? 'ABONO PARCIAL' : 'PENDIENTE'
+            mapped.estado
           ];
         });
 
@@ -1862,7 +1435,7 @@ export class NominaController {
           ''
         ];
 
-        const totalsRow = sheet.addRow(totalsRowValues);
+        const totalsRow = sheet.addRow(dataRows.length ? totalsRowValues : ['TOTAL', '', '', '', ...Array(13).fill(0), '']);
         sheet.mergeCells(`A${currentRowIndex}:C${currentRowIndex}`);
         totalsRow.height = 22;
 
@@ -1913,8 +1486,8 @@ export class NominaController {
         });
       };
 
-      addQuincenaSheet('1ra Quincena', `NÓMINA DE COLABORADORES — 1RA QUINCENA — ${mesName.toUpperCase()} ${yVal}`, nominasQ1, 1, q1Inicio, q1Fin);
-      addQuincenaSheet('2da Quincena', `NÓMINA DE COLABORADORES — 2DA QUINCENA — ${mesName.toUpperCase()} ${yVal}`, nominasQ2, 2, q2Inicio, q2Fin);
+      addQuincenaSheet('1ra Quincena', `NÓMINA DE COLABORADORES — 1RA QUINCENA — ${mesName.toUpperCase()} ${yVal}`, nominasQ1);
+      addQuincenaSheet('2da Quincena', `NÓMINA DE COLABORADORES — 2DA QUINCENA — ${mesName.toUpperCase()} ${yVal}`, nominasQ2);
 
       // Hoja 3: Detalle de Movimientos
       const detailSheet = workbook.addWorksheet('Detalle de Movimientos');
@@ -1929,15 +1502,19 @@ export class NominaController {
 
       let detailRowIndex = 3;
 
+      const empleados = await prisma.empleado.findMany({
+        select: { id: true, nombre: true }, orderBy: { nombre: 'asc' },
+      });
       for (const emp of empleados) {
-        const empHE = detailedHorasExtras.filter(h => h.colaboradorId === emp.id);
+        const empHE = detailedHorasExtras.filter(h => h.colaboradorId === emp.id && h.aprobacionEstado === 'APROBADA');
         const empIng = detailedIngresos.filter(i => i.empleadoId === emp.id);
         const empEgr = detailedEgresos.filter(e => e.empleadoId === emp.id);
         const hasMovements = empHE.length > 0 || empIng.length > 0 || empEgr.length > 0;
+        if (!hasMovements) continue;
 
         detailSheet.mergeCells(`A${detailRowIndex}:E${detailRowIndex}`);
         const nameCell = detailSheet.getCell(`A${detailRowIndex}`);
-        nameCell.value = `COLABORADOR: ${emp.nombre.toUpperCase()} (${emp.tieneContrato !== false ? 'CONTRATO' : 'POR ASIS'})`;
+        nameCell.value = `COLABORADOR · ${emp.nombre.toUpperCase()}`;
         nameCell.font = { name: 'Calibri', size: 10, bold: true, color: { argb: 'FF1F4E78' } };
         nameCell.fill = {
           type: 'pattern',
@@ -2006,12 +1583,6 @@ export class NominaController {
             egr.motivo || '',
             totalVal
           ];
-          detailSheet.addRow(rowValues);
-          detailRowIndex++;
-        }
-
-        if (!hasMovements) {
-          const rowValues = ['—', '—', 'SIN MOVIMIENTOS', 'No registra horas extras, ingresos ni egresos en el período.', 0];
           detailSheet.addRow(rowValues);
           detailRowIndex++;
         }
