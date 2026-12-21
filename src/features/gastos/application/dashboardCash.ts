@@ -2,7 +2,8 @@ import type { Prisma } from '@prisma/client';
 import { getEcuadorDateString as day } from '../../../shared/utils/dateOnly.js';
 import { leerRoles } from '../../nomina/application/payrollRead.js';
 import { calcularRol } from '../../nomina/application/payrollCalculation.js';
-import { balancePeriod, expenseCategory, paymentInPeriod, roundMoney, roleCutoff, type BalancePeriod } from './balanceRules.js';
+import { balancePeriod, paymentInPeriod, roundMoney, roleCutoff, type BalancePeriod } from './balanceRules.js';
+import { clasificadorPeriodo, movimientosDeCaja } from './balanceClassification.js';
 import { cashByRole, otherPaymentMonths, payrollCash } from './payrollCash.js';
 
 const DAY = 86_400_000;
@@ -18,8 +19,10 @@ export async function dashboardCash(db: Prisma.TransactionClient, period: Balanc
   const previous = previousPeriod(period);
   const both = balancePeriod(previous.desde, period.hasta);
   const { payrollPayments, general, manual } = await payrollCash(db, both);
+  const clasificar = await clasificadorPeriodo(db, both);
+  const cajaEspecial = movimientosDeCaja();
   const ingresos = await db.ingreso.findMany({
-    where: { fecha: both.calendar }, select: { fecha: true, monto: true },
+    where: { fecha: both.calendar }, select: { id: true, fecha: true, monto: true, categoria: true, updatedAt: true },
   });
   const cobros = await db.abonoProforma.findMany({
     where: { fecha: both.payments }, select: { fecha: true, monto: true },
@@ -49,8 +52,22 @@ export async function dashboardCash(db: Prisma.TransactionClient, period: Balanc
       anterior[campo] += cantidad;
     }
   }
-  for (const row of [...ingresos, ...cobros]) add(row);
-  for (const row of general) add(row, expenseCategory(row.categoria));
+  for (const row of cobros) add(row);
+  for (const row of ingresos) {
+    add(row);
+    const grupo = clasificar.ingreso(row);
+    if (grupo !== 'Otros ingresos' && paymentInPeriod(row.fecha, period)) cajaEspecial.agregar('entradas', grupo, row.monto);
+  }
+  const gastosIncluidosEnCompras: string[] = [];
+  for (const row of general) {
+    if (clasificar.incluidoEnCompras(row)) {
+      gastosIncluidosEnCompras.push(row.id);
+      continue;
+    }
+    const { grupo, devenga } = clasificar.gasto(row);
+    add(row, grupo);
+    if (!devenga && paymentInPeriod(row.fecha, period)) cajaEspecial.agregar('salidas', grupo, row.monto);
+  }
   for (const row of manual) add(row, 'Otros gastos de personal');
   for (const row of compras) add(row, 'Compras (OC)');
   for (const row of anticipos) add(row, 'Anticipos separados');
@@ -79,6 +96,7 @@ export async function dashboardCash(db: Prisma.TransactionClient, period: Balanc
     cruces.set(key, item);
   }
   return {
+    movimientosCaja: cajaEspecial.detalle, gastosIncluidosEnCompras,
     totalIngresos: actual.ingresos / 100, totalEgresos: actual.egresos / 100,
     totalIngresosPrev: anterior.ingresos / 100, totalEgresosPrev: anterior.egresos / 100,
     dailyData: [...daily].map(([fecha, v]) => ({

@@ -1642,7 +1642,7 @@ export class GastosController {
 
       // La distribución, los indicadores y la serie diaria comparten el mismo cálculo de caja.
       const { totalIngresos, totalEgresos, totalIngresosPrev, totalEgresosPrev,
-        dailyData, egresosDistribucion, anticiposPeriodo, nomina } = await prisma.$transaction(async tx => {
+        dailyData, egresosDistribucion, anticiposPeriodo, nomina, movimientosCaja, gastosIncluidosEnCompras } = await prisma.$transaction(async tx => {
         await tx.$executeRaw`SET TRANSACTION READ ONLY`;
         return dashboardCash(tx, period);
       }, { isolationLevel: 'RepeatableRead', timeout: 30000 });
@@ -1654,7 +1654,7 @@ export class GastosController {
           include: { ...relaciones, proforma: { select: { id: true, clienteNombre: true } } },
         }),
         prisma.ingreso.findMany({ where: { fecha: period.calendar }, include: relaciones, orderBy: { fecha: 'desc' }, take: 5 }),
-        prisma.gasto.findMany({ where: { fecha: period.calendar }, include: relaciones, orderBy: { fecha: 'desc' }, take: 5 }),
+        prisma.gasto.findMany({ where: { fecha: period.calendar, id: { notIn: gastosIncluidosEnCompras } }, include: relaciones, orderBy: { fecha: 'desc' }, take: 5 }),
         prisma.abonoCompra.findMany({
           where: { fecha: period.payments },
           include: { ...relaciones, ordenCompra: { select: { numero: true, proveedor: { select: { nombre: true } } } } },
@@ -1859,6 +1859,7 @@ export class GastosController {
           nomina,
           dailyData,
           egresosDistribucion,
+          movimientosCaja,
           quickSummary: {
             ocsPendientes: ocsPendientesCount,
             proformasAprobadas: proformasAprobadasCount,

@@ -59,7 +59,7 @@ test('los pagos de otros roles, anticipos, gastos manuales y compras se cuentan 
   ].map(g => ({...g, fecha, concepto:'NÓMINA'}));
   const orden = { fecha, total:40, estado:'aprobada', cheques:[], abonos:[{fecha,monto:10},{fecha:new Date('2026-10-03'),monto:30}] };
   const db:any = {
-    proforma:empty, proyecto:{...empty,groupBy:async()=>[]}, proyectoFase:empty, ingreso:empty, abonoProforma:empty,
+    balanceClasificacion:empty,proforma:empty, proyecto:{...empty,groupBy:async()=>[]}, proyectoFase:empty, ingreso:empty, abonoProforma:empty,
     gasto:{findMany:async()=>gastos}, ordenCompra:{findMany:async()=>[orden,{...orden,estado:'anulada',abonos:[{fecha,monto:2}]}]},
     abonoCompra:{findMany:async()=>[{fecha,monto:10,ordenCompra:orden},{fecha,monto:2,ordenCompra:orden},{fecha,monto:25,ordenCompra:{fecha:new Date('2026-08-15')}}]},
     nominaRegistro:{findMany:async(args:any)=>args.select ? [
@@ -95,7 +95,7 @@ test('los pagos de otros roles, anticipos, gastos manuales y compras se cuentan 
 
 test('payroll cash flow follows payment date and only advances count as cash expenses',async()=>{
   const empty={findMany:async()=>[]};
-  const db:any={proforma:empty,proyecto:{...empty,groupBy:async()=>[]},proyectoFase:empty,ingreso:empty,abonoProforma:empty,gasto:empty,ordenCompra:empty,abonoCompra:empty,
+  const db:any={balanceClasificacion:empty,proforma:empty,proyecto:{...empty,groupBy:async()=>[]},proyectoFase:empty,ingreso:empty,abonoProforma:empty,gasto:empty,ordenCompra:empty,abonoCompra:empty,
     nominaRegistro:{findMany:async(args:any)=>args.select ? [{abonos:JSON.stringify([{fecha:'2026-09-15',monto:20},{fecha:'2026-10-15',monto:90}])}] : []},
     egreso:{findMany:async(args:any)=>{assert.equal(args.where.tipo,'ANTICIPO');return [{fecha:new Date('2026-09-02T00:00:00Z'),monto:5}];}},
   };

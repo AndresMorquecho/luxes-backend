@@ -20,6 +20,7 @@ test('origen del rol y mes de salida no se intercambian en el cambio de año', (
 test('caja diaria y distribución incluyen el primer día, separan anticipos y excluyen deuda de compras', async () => {
   const fecha = new Date('2026-09-01');
   const db = {
+    balanceClasificacion:{findMany:async()=>[]},
     nominaRegistro:{ findMany:async (args: { select?: unknown }) => args.select ? [
       {fechaFin:new Date('2026-08-31'),abonos:[{fecha,id:'a',monto:100}]},
       {fechaFin:new Date('2026-09-15'),abonos:[{fecha,id:'b',monto:50}]},

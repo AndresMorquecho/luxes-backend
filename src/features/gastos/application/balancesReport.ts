@@ -1,6 +1,7 @@
 import type { Prisma } from '@prisma/client';
 import { getEcuadorDateString } from '../../../shared/utils/dateOnly.js';
-import { type BalancePeriod, paymentInPeriod, paymentMonth, saleBalance, summarizeSurveys, roundMoney, roleCutoff, expenseCategory } from './balanceRules.js';
+import { type BalancePeriod, paymentInPeriod, paymentMonth, saleBalance, summarizeSurveys, roundMoney, roleCutoff } from './balanceRules.js';
+import { clasificadorPeriodo, movimientosDeCaja } from './balanceClassification.js';
 import { balanceChecks } from './balanceChecks.js';
 import { calcularRol } from '../../nomina/application/payrollCalculation.js';
 import { leerRoles } from '../../nomina/application/payrollRead.js';
@@ -120,9 +121,13 @@ export async function getBalancesReportData(db: Prisma.TransactionClient, period
         include: { metodoPago: true, proforma: { select: { fecha: true } } }
       })).filter(a => paymentInPeriod(a.fecha, period));
 
+      const clasificar = await clasificadorPeriodo(db, period);
+      const cajaEspecial = movimientosDeCaja();
       const ingresosPorMetodo: Record<string, number> = {};
 
       for (const ing of allIngresos) {
+        const grupo = clasificar.ingreso(ing);
+        if (grupo !== 'Otros ingresos') cajaEspecial.agregar('entradas', grupo, ing.monto);
         const mName = ing.metodoPago?.nombre || 'Otros';
         ingresosPorMetodo[mName] = (ingresosPorMetodo[mName] || 0) + Number(ing.monto);
       }
@@ -234,11 +239,16 @@ export async function getBalancesReportData(db: Prisma.TransactionClient, period
       }
 
       const otrosPorTipo: Record<string, number> = {};
-      const gastosDirectos = [...allGastosGeneral, ...manual];
+      const gastosDirectos = [...allGastosGeneral.filter(g => !clasificar.incluidoEnCompras(g)), ...manual];
       const manuales = new Set(manual);
       for (const g of gastosDirectos) {
-        const targetCat = manuales.has(g) ? 'Otros gastos de personal' : expenseCategory(g.categoria);
+        const { grupo: targetCat, devenga } = manuales.has(g)
+          ? { grupo: 'Otros gastos de personal', devenga: true } : clasificar.gasto(g);
         otrosPorTipo[targetCat] = roundMoney((otrosPorTipo[targetCat] || 0) + Number(g.monto));
+        if (!devenga) {
+          cajaEspecial.agregar('salidas', targetCat, g.monto);
+          continue;
+        }
         gastosPorTipo[targetCat] = otrosPorTipo[targetCat];
 
         const f = new Date(g.fecha);
@@ -355,9 +365,12 @@ export async function getBalancesReportData(db: Prisma.TransactionClient, period
             deOtrasOrdenes: roundMoney(abonosCompra.reduce((s, a) =>
               s + (paymentInPeriod(a.ordenCompra.fecha, period) ? 0 : Number(a.monto)), 0)),
           },
+          movimientosCaja: cajaEspecial.detalle,
           ingresosDetalle: {
             cobrosVentas: roundMoney(abonosProforma.reduce((s,a)=>s+Number(a.monto),0)),
-            otrosIngresos: roundMoney(allIngresos.reduce((s,a)=>s+Number(a.monto),0)),
+            otrosIngresos: roundMoney(allIngresos.filter(i => clasificar.ingreso(i) === 'Otros ingresos')
+              .reduce((s,a)=>s+Number(a.monto),0)),
+            ...cajaEspecial.detalle.entradas,
           },
           carteraPeriodo: {
             ventas: roundMoney(balances.reduce((s,b)=>s+b.total,0)),

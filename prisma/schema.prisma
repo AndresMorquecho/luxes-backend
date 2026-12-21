@@ -660,6 +660,24 @@ model AbonoProforma {
 
 // ── Módulo de Gastos ───────────────────────────────────────────────────────────
 
+// Clasificación para reportes. Se conserva cada versión sin alterar el libro de caja.
+model BalanceClasificacion {
+  origen        String
+  movimientoId  String   @map("movimiento_id")
+  version       DateTime @db.Timestamp(3)
+  fecha         DateTime @db.Date
+  monto         Decimal  @db.Decimal(12, 2)
+  original      String
+  categoria     String
+  motivo        String
+  abonoId       String?  @unique @map("abono_id")
+  creadoEn      DateTime @default(now()) @map("creado_en")
+
+  @@id([origen, movimientoId, version])
+  @@index([fecha])
+  @@map("balance_clasificaciones")
+}
+
 model Gasto {
   id             String                  @id
   concepto       String
