@@ -4,7 +4,7 @@ import { type BalancePeriod, paymentInPeriod, paymentMonth, saleBalance, summari
 import { balanceChecks } from './balanceChecks.js';
 import { calcularRol } from '../../nomina/application/payrollCalculation.js';
 import { leerRoles } from '../../nomina/application/payrollRead.js';
-import { cashByRole, payrollCash } from './payrollCash.js';
+import { cashByRole, otherPaymentMonths, payrollCash } from './payrollCash.js';
 
 const MONTHS = ['ENE','FEB','MAR','ABR','MAY','JUN','JUL','AGO','SEP','OCT','NOV','DIC'];
 
@@ -162,6 +162,7 @@ export async function getBalancesReportData(db: Prisma.TransactionClient, period
         'Semana 5': 0
       };
 
+      const abonosDeRoles: { fecha: string; monto: number }[] = [];
       const nominaPorRol: Record<string, number> = {};
       let totalIess = 0;
 
@@ -170,6 +171,7 @@ export async function getBalancesReportData(db: Prisma.TransactionClient, period
       let pendienteCorte = 0, excedenteCorte = 0, rolesPorRevisar = 0, pendienteMarcadoPagado = 0;
       for (const n of nominas) {
         const cp = calcularRol(n);
+        abonosDeRoles.push(...cp.abonos);
         const costoLaboral = cp.netoRecibir;
         gastosPorTipo['Nómina'] = roundMoney(gastosPorTipo['Nómina'] + costoLaboral);
         totalIess = roundMoney(totalIess + cp.iess);
@@ -390,7 +392,9 @@ export async function getBalancesReportData(db: Prisma.TransactionClient, period
             iessTotal: totalIess, abonadoRol, abonadoFueraPeriodo: roundMoney(abonadoAntes + abonadoDespues),
             pendiente, excedente, pagosPeriodo, anticipos, pendienteMarcadoPagado, rolesPorRevisar,
             abonadoAntes, abonadoEnPeriodo, abonadoDespues, sinFecha, pendienteCorte, excedenteCorte,
-            ...caja, conflictosCategoria: conflictos.length, avisos
+            ...caja, conflictosCategoria: conflictos.length, avisos,
+            otrosMeses: period.desde.slice(0, 7) === period.hasta.slice(0, 7)
+              ? otherPaymentMonths(abonosDeRoles, period.desde.slice(0, 7)) : [],
           },
           cuentasPorPagar: monthsList.reduce((acc: any, m) => {
             acc[m] = ctasPorPagarPorMes[m] || { total: 0, pagado: 0, pendiente: 0 };

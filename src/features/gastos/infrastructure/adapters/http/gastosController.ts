@@ -1,4 +1,5 @@
-import { balancePeriod } from '../../../application/balanceRules.js';
+import { dashboardCash, previousPeriod } from '../../../application/dashboardCash.js';
+import { balancePeriod, paymentInPeriod, roundMoney } from '../../../application/balanceRules.js';
 import { getBalancesReportData } from '../../../application/balancesReport.js';
 import type { Request, Response } from 'express';
 import { prisma } from '../../../../../config/prismaClient.js';
@@ -1421,22 +1422,17 @@ export class GastosController {
 
   async getDashboardSummary(req: Request, res: Response): Promise<Response> {
     try {
-      const { desde, hasta } = req.query;
-
-      // Default: últimos 30 días
-      let desdeDate = new Date();
-      desdeDate.setDate(desdeDate.getDate() - 30);
-      desdeDate = parseEcuadorStartDate(desdeDate.toISOString().slice(0, 10));
-
-      if (desde) {
-        desdeDate = parseEcuadorStartDate(String(desde));
+      const hoy = new Date(Date.now() - 5 * 3600000).toISOString().slice(0, 10);
+      const porDefecto = new Date(Date.parse(hoy) - 29 * 86400000).toISOString().slice(0, 10);
+      let period;
+      try {
+        period = balancePeriod(req.query.desde || porDefecto, req.query.hasta || hoy);
+      } catch {
+        return res.status(400).json({ success: false, error: { message: 'Indica un período válido.' } });
       }
-
-      let hastaLimit = parseEcuadorEndDate(new Date().toISOString().slice(0, 10));
-
-      if (hasta) {
-        hastaLimit = parseEcuadorEndDate(String(hasta));
-      }
+      const desdeDate = period.timestamps.gte;
+      const hastaLimit = new Date(period.timestamps.lt.getTime() - 1);
+      const previous = previousPeriod(period);
 
       // 1. Usuarios y actividades
       const dbUsers = await prisma.user.findMany({
@@ -1574,7 +1570,7 @@ export class GastosController {
 
       // 3. Proformas en el período
       const proformas = await prisma.proforma.findMany({
-        where: { fecha: { gte: desdeDate, lte: hastaLimit } },
+        where: { fecha: period.calendar },
         include: { items: true }
       });
 
@@ -1644,52 +1640,31 @@ export class GastosController {
         }
       }
 
-      // 5. Últimos movimientos financieros y KPIs
-      const abonosProforma = await prisma.abonoProforma.findMany({
-        where: { fecha: { gte: desdeDate, lte: hastaLimit } },
-        include: {
-          metodoPago: true,
-          registradoPor: { select: { nombre: true } },
-          proforma: true,
-        },
-      });
+      // La distribución, los indicadores y la serie diaria comparten el mismo cálculo de caja.
+      const { totalIngresos, totalEgresos, totalIngresosPrev, totalEgresosPrev,
+        dailyData, egresosDistribucion, anticiposPeriodo, nomina } = await prisma.$transaction(async tx => {
+        await tx.$executeRaw`SET TRANSACTION READ ONLY`;
+        return dashboardCash(tx, period);
+      }, { isolationLevel: 'RepeatableRead', timeout: 30000 });
 
-      const dbIngresos = await prisma.ingreso.findMany({
-        where: { fecha: { gte: desdeDate, lte: hastaLimit } },
-        include: {
-          metodoPago: true,
-          registradoPor: { select: { nombre: true } },
-        },
-      });
-
-      const dbGastos = await prisma.gasto.findMany({
-        where: { fecha: { gte: desdeDate, lte: hastaLimit } },
-        include: {
-          metodoPago: true,
-          registradoPor: { select: { nombre: true } },
-        },
-      });
-
-      const abonosCompra = await prisma.abonoCompra.findMany({
-        where: { fecha: { gte: desdeDate, lte: hastaLimit } },
-        include: {
-          metodoPago: true,
-          registradoPor: { select: { nombre: true } },
-          ordenCompra: {
-            include: {
-              proveedor: true,
-              cuentaPorPagar: {
-                select: { montoTotal: true, saldo: true },
-              },
-            },
-          },
-        },
-      });
+      const relaciones = { metodoPago: true, registradoPor: { select: { nombre: true } } } as const;
+      const [abonosProforma, dbIngresos, dbGastos, abonosCompra] = await Promise.all([
+        prisma.abonoProforma.findMany({
+          where: { fecha: period.payments },
+          include: { ...relaciones, proforma: { select: { id: true, clienteNombre: true } } },
+        }),
+        prisma.ingreso.findMany({ where: { fecha: period.calendar }, include: relaciones, orderBy: { fecha: 'desc' }, take: 5 }),
+        prisma.gasto.findMany({ where: { fecha: period.calendar }, include: relaciones, orderBy: { fecha: 'desc' }, take: 5 }),
+        prisma.abonoCompra.findMany({
+          where: { fecha: period.payments },
+          include: { ...relaciones, ordenCompra: { select: { numero: true, proveedor: { select: { nombre: true } } } } },
+        }),
+      ]);
 
       interface Movement {
         id: string;
         tipo: 'ingreso' | 'egreso';
-        origen: 'proforma' | 'gasto' | 'orden_compra' | 'cuenta_por_pagar' | 'ingreso_manual';
+        origen: 'proforma' | 'gasto' | 'orden_compra' | 'anticipo' | 'ingreso_manual';
         fecha: Date;
         monto: number;
         descripcion: string;
@@ -1700,13 +1675,11 @@ export class GastosController {
       }
 
       const recentMovements: Movement[] = [];
-      let totalIngresos = 0;
-      let totalEgresos = 0;
 
       // Incomes
       for (const ab of abonosProforma) {
+        if (!paymentInPeriod(ab.fecha, period)) continue;
         const monto = Number(ab.monto);
-        totalIngresos += monto;
         recentMovements.push({
           id: ab.id,
           tipo: 'ingreso',
@@ -1724,7 +1697,6 @@ export class GastosController {
       // Manual Incomes
       for (const ing of dbIngresos) {
         const monto = Number(ing.monto);
-        totalIngresos += monto;
         recentMovements.push({
           id: ing.id,
           tipo: 'ingreso',
@@ -1742,7 +1714,6 @@ export class GastosController {
       // Expenses - General Gastos
       for (const g of dbGastos) {
         const monto = Number(g.monto);
-        totalEgresos += monto;
         recentMovements.push({
           id: g.id,
           tipo: 'egreso',
@@ -1759,11 +1730,10 @@ export class GastosController {
 
       // Expenses - OC Payments
       for (const ab of abonosCompra) {
+        if (!paymentInPeriod(ab.fecha, period)) continue;
         const monto = Number(ab.monto);
-        totalEgresos += monto;
         const ref = ab.referencia || '';
         const esPagoAjuste = /ajuste por edición/i.test(ref);
-        const cxp = ab.ordenCompra?.cuentaPorPagar;
         const baseDesc = esPagoAjuste
           ? `Pago ajuste OC ${ab.ordenCompra?.numero || ''}`
           : `Pago OC ${ab.ordenCompra?.numero || ''}`;
@@ -1781,80 +1751,27 @@ export class GastosController {
         });
       }
 
-      // Expenses - OC saldos pendientes (compromiso)
-      const cxpDashboard = await prisma.cuentaPorPagar.findMany({
-        where: {
-          saldo: { gt: 0.01 },
-          ordenCompra: {
-            estado: { in: ['aprobada', 'parcialmente_recibida'] },
-            fecha: { gte: desdeDate, lte: hastaLimit },
-          },
-        },
-        include: {
-          ordenCompra: { include: { proveedor: true } },
-        },
-      });
-      for (const cxp of cxpDashboard) {
-        const saldo = Number(cxp.saldo);
-        const oc = cxp.ordenCompra;
-        if (!oc) continue;
-        totalEgresos += saldo;
+      for (const a of anticiposPeriodo) {
         recentMovements.push({
-          id: `cxp-saldo-${cxp.id}`,
-          tipo: 'egreso',
-          origen: 'cuenta_por_pagar',
-          fecha: oc.fecha,
-          monto: saldo,
-          descripcion: `Saldo pendiente OC ${oc.numero}`,
-          referencia: `Total $${Number(cxp.montoTotal).toFixed(2)}`,
-          metodoPago: 'Cuenta por pagar',
-          entidad: oc.proveedor?.nombre || 'Sin proveedor',
-          usuario: '—',
+          id: a.id, tipo: 'egreso', origen: 'anticipo', fecha: a.fecha, monto: Number(a.monto),
+          descripcion: 'Anticipo de personal', referencia: '', metodoPago: 'Sin especificar', entidad: '', usuario: '—',
         });
       }
-
-      // 1. Previous period metrics for trend analysis
-      const rangeMs = hastaLimit.getTime() - desdeDate.getTime();
-      const desdePrevDate = new Date(desdeDate.getTime() - rangeMs);
-      const hastaPrevDate = new Date(desdeDate.getTime() - 1);
-
-      const prevAbonosProforma = await prisma.abonoProforma.findMany({
-        where: { fecha: { gte: desdePrevDate, lte: hastaPrevDate } },
-        select: { monto: true }
-      });
-      const prevIngresos = await prisma.ingreso.findMany({
-        where: { fecha: { gte: desdePrevDate, lte: hastaPrevDate } },
-        select: { monto: true }
-      });
-      const totalIngresosPrev = prevAbonosProforma.reduce((sum, ab) => sum + Number(ab.monto), 0) + prevIngresos.reduce((sum, ab) => sum + Number(ab.monto), 0);
-
-      const prevGastos = await prisma.gasto.findMany({
-        where: { fecha: { gte: desdePrevDate, lte: hastaPrevDate } },
-        select: { monto: true }
-      });
-      const totalGastosPrev = prevGastos.reduce((sum, g) => sum + Number(g.monto), 0);
-
-      const prevAbonosCompra = await prisma.abonoCompra.findMany({
-        where: { fecha: { gte: desdePrevDate, lte: hastaPrevDate } },
-        select: { monto: true }
-      });
-      const totalAbonosCompraPrev = prevAbonosCompra.reduce((sum, ab) => sum + Number(ab.monto), 0);
 
       const prevCxP = await prisma.cuentaPorPagar.findMany({
         where: {
           ordenCompra: {
-            fecha: { gte: desdePrevDate, lte: hastaPrevDate }
+            fecha: previous.calendar
           }
         },
         select: { saldo: true }
       });
       const totalCxPPrev = prevCxP.reduce((sum, c) => sum + Number(c.saldo), 0);
 
-      const totalEgresosPrev = totalGastosPrev + totalAbonosCompraPrev + totalCxPPrev;
       const balancePrev = totalIngresosPrev - totalEgresosPrev;
 
       const prevProformas = await prisma.proforma.findMany({
-        where: { fecha: { gte: desdePrevDate, lte: hastaPrevDate }, estado: 'Aprobada' },
+        where: { fecha: previous.calendar, estado: 'Aprobada' },
         include: { items: true, abonos: true }
       });
       let totalProformasPendienteCobroPrev = 0;
@@ -1869,8 +1786,8 @@ export class GastosController {
       }
 
       const pctChange = (curr: number, prev: number) => {
-        if (prev === 0) return curr > 0 ? 100 : 0;
-        return Number((((curr - prev) / prev) * 100).toFixed(1));
+        if (prev === 0) return null;
+        return Number((((curr - prev) / Math.abs(prev)) * 100).toFixed(1));
       };
 
       const changeBalance = pctChange(totalIngresos - totalEgresos, balancePrev);
@@ -1878,72 +1795,6 @@ export class GastosController {
       const changeEgresos = pctChange(totalEgresos, totalEgresosPrev);
       const changeProformasPendienteCobro = pctChange(totalProformasPendienteCobro, totalProformasPendienteCobroPrev);
       const changeCxPPendientes = pctChange(totalCxPPendientes, totalCxPPrev);
-
-      // 2. Daily Data for Flow Chart & Sparklines
-      const dailyDataMap: Record<string, { ingresos: number; egresos: number; balance: number }> = {};
-      let cur = new Date(desdeDate);
-      while (cur <= hastaLimit) {
-        const dayKey = cur.toISOString().split('T')[0];
-        dailyDataMap[dayKey] = { ingresos: 0, egresos: 0, balance: 0 };
-        cur.setDate(cur.getDate() + 1);
-      }
-
-      for (const ab of abonosProforma) {
-        const dayKey = ab.fecha.toISOString().split('T')[0];
-        if (dailyDataMap[dayKey]) {
-          dailyDataMap[dayKey].ingresos += Number(ab.monto);
-        }
-      }
-      for (const ing of dbIngresos) {
-        const dayKey = ing.fecha.toISOString().split('T')[0];
-        if (dailyDataMap[dayKey]) {
-          dailyDataMap[dayKey].ingresos += Number(ing.monto);
-        }
-      }
-      for (const g of dbGastos) {
-        const dayKey = g.fecha.toISOString().split('T')[0];
-        if (dailyDataMap[dayKey]) {
-          dailyDataMap[dayKey].egresos += Number(g.monto);
-        }
-      }
-      for (const ab of abonosCompra) {
-        const dayKey = ab.fecha.toISOString().split('T')[0];
-        if (dailyDataMap[dayKey]) {
-          dailyDataMap[dayKey].egresos += Number(ab.monto);
-        }
-      }
-      for (const cxp of cxpDashboard) {
-        const dayKey = cxp.ordenCompra?.fecha.toISOString().split('T')[0];
-        if (dayKey && dailyDataMap[dayKey]) {
-          dailyDataMap[dayKey].egresos += Number(cxp.saldo);
-        }
-      }
-
-      const dailyData = Object.entries(dailyDataMap).map(([fecha, val]) => ({
-        fecha,
-        ingresos: val.ingresos,
-        egresos: val.egresos,
-        balance: val.ingresos - val.egresos
-      })).sort((a, b) => a.fecha.localeCompare(b.fecha));
-
-      // 3. Egresos Breakdown by Category (Distribución de Egresos)
-      const egresosPorCategoria: Record<string, number> = {};
-      for (const g of dbGastos) {
-        const category = g.categoria || 'Otros';
-        const monto = Number(g.monto);
-        egresosPorCategoria[category] = (egresosPorCategoria[category] || 0) + monto;
-      }
-      const ocTotal = abonosCompra.reduce((sum, ab) => sum + Number(ab.monto), 0) + cxpDashboard.reduce((sum, cxp) => sum + Number(cxp.saldo), 0);
-      if (ocTotal > 0) {
-        egresosPorCategoria['Compras'] = (egresosPorCategoria['Compras'] || 0) + ocTotal;
-      }
-
-      const totalEgresosCalculado = Object.values(egresosPorCategoria).reduce((a, b) => a + b, 0);
-      const egresosDistribucion = Object.entries(egresosPorCategoria).map(([categoria, valor]) => ({
-        categoria: categoria.charAt(0).toUpperCase() + categoria.slice(1),
-        valor,
-        porcentaje: totalEgresosCalculado > 0 ? Number(((valor / totalEgresosCalculado) * 100).toFixed(1)) : 0
-      })).sort((a, b) => b.valor - a.valor);
 
       // 4. Quick Summary Counts
       const ocsPendientesCount = await prisma.ordenCompra.count({
@@ -1968,14 +1819,11 @@ export class GastosController {
       return res.status(200).json({
         success: true,
         data: {
-          periodo: {
-            desde: desdeDate,
-            hasta: hastaLimit
-          },
+          periodo: { desde: period.desde, hasta: period.hasta },
           kpi: {
             ingresos: totalIngresos,
             egresos: totalEgresos,
-            balance: totalIngresos - totalEgresos,
+            balance: roundMoney(totalIngresos - totalEgresos),
             proformasTotal: proformas.length,
             proformasMonto: totalFacturado,
             porAprobar: porAprobarCount,
@@ -2007,7 +1855,8 @@ export class GastosController {
             };
           }),
           proyectosFaseCount,
-          recentMovements: top5Movements,
+          recentMovements: top5Movements.map(m => ({ ...m, dia: getEcuadorDateString(m.fecha) })),
+          nomina,
           dailyData,
           egresosDistribucion,
           quickSummary: {

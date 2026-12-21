@@ -77,6 +77,18 @@ export async function payrollCash(db: Prisma.TransactionClient, period: BalanceP
   return { general, manual, payrollPayments, conflictos, avisos: avisos.sort((a,b) => a.fecha.localeCompare(b.fecha)) };
 }
 
+
+// Movimientos aplicados al rol del mes, agrupados por la fecha real del abono.
+// Son la vista inversa de porMesRol y no se vuelven a sumar a la caja.
+export function otherPaymentMonths(abonos: { fecha: string; monto: number }[], mesRol: string) {
+  const meses = new Map<string, number>();
+  for (const ab of abonos) {
+    const mes = getEcuadorDateString(ab.fecha).slice(0, 7);
+    if (mes && mes !== mesRol) meses.set(mes, (meses.get(mes) ?? 0) + Math.round(ab.monto * 100));
+  }
+  return [...meses].sort(([a], [b]) => a.localeCompare(b)).map(([mes, cents]) => ({ mes, monto: cents / 100 }));
+}
+
 export function cashByRole(items: Payment[], period: BalancePeriod) {
   const grupos = new Map<string, { mes: string; cantidad: number; monto: number }>();
   for (const p of items) {

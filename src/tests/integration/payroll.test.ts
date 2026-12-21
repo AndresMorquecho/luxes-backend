@@ -14,6 +14,7 @@ const { env } = await import('../../config/env.js');
 const { createNominaModule } = await import('../../features/nomina/infrastructure/composition/nominaContainer.js');
 const { calcularRol, money, payrollInclude } = await import('../../features/nomina/application/payrollCalculation.js');
 const { getBalancesReportData } = await import('../../features/gastos/application/balancesReport.js');
+const { dashboardCash } = await import('../../features/gastos/application/dashboardCash.js');
 const { balancePeriod } = await import('../../features/gastos/application/balanceRules.js');
 
 test('roles, saldos, pagos y Excel por mes en copia local', async t => {
@@ -69,7 +70,16 @@ test('roles, saldos, pagos y Excel por mes en copia local', async t => {
         await tx.$executeRawUnsafe('SET TRANSACTION READ ONLY');
         return getBalancesReportData(tx, balancePeriod(prefix + '01', prefix + last));
       });
+      const dashboard = await prisma.$transaction(async tx => {
+        await tx.$executeRawUnsafe('SET TRANSACTION READ ONLY');
+        return dashboardCash(tx, balancePeriod(prefix + '01', prefix + last));
+      });
       const n = balance.nomina;
+      assert.equal(dashboard.nomina.pagosPeriodo, n.pagosPeriodo);
+      assert.equal(dashboard.nomina.anticipos, n.anticipos);
+      assert.equal(dashboard.nomina.abonadoEnPeriodo, n.abonadoEnPeriodo);
+      assert.deepEqual(dashboard.nomina.porMesRol, n.porMesRol);
+      assert.deepEqual(dashboard.nomina.otrosMeses, n.otrosMeses);
       assert.deepEqual(totals.map(money), [balance.gastosDevengados.porTipo['Nómina'], n.abonadoRol, n.pendiente, n.excedente]);
       assert.equal(money(n.abonadoRol + n.pendiente - n.excedente), money(totals[0]));
       assert.equal(money(n.abonadoAntes + n.abonadoEnPeriodo + n.pendienteCorte - n.excedenteCorte), money(totals[0]));
@@ -77,6 +87,9 @@ test('roles, saldos, pagos y Excel por mes en copia local', async t => {
       assert.equal(money(n.porMesRol.reduce((s,g) => s + g.monto, 0)), n.pagosPeriodo);
       const total = (o: Record<string,number>) => money(Object.values(o).reduce((s,v) => s + v, 0));
       assert.equal(total(balance.egresos.desglose), total(balance.egresos.porMes));
+      assert.equal(dashboard.totalIngresos, total(balance.ingresosDetalle));
+      assert.equal(dashboard.totalEgresos, total(balance.egresos.desglose));
+      assert.equal(money(dashboard.dailyData.reduce((s, d) => s + d.egresos, 0)), dashboard.totalEgresos);
       assert.equal(total(balance.egresos.porTipo), total(balance.egresos.porMes));
       assert.equal(total(balance.gastosDevengados.porTipo), total(balance.gastosDevengados.porMes));
       assert.equal(total(balance.gastosDevengados.porSemana), total(balance.gastosDevengados.porMes));

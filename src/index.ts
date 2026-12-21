@@ -361,7 +361,7 @@ async function bootstrap() {
   });
 
   app.get(['/health', '/api/health'], (_req, res) => {
-    res.json({ status: 'ok', service: 'luxes-backend', features: { safeEmployeeArchive: 2, payrollReconciliation: 2 } });
+    res.json({ status: 'ok', service: 'luxes-backend', features: { safeEmployeeArchive: 2, payrollReconciliation: 2, dashboardPayroll: 1 } });
   });
 
   // Archivos de proyecto (diseño / evidencias): público, sin JWT — <img> no envía Authorization
