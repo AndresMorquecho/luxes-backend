@@ -1,3 +1,5 @@
+import { cuentaDe } from './cuentaBancaria.js';
+
 // Los selectores envían YYYY-MM-DD. No adelantar el débito a las 19h
 // del día anterior en Ecuador, ni mover las marcas de tiempo explícitas.
 export function fechaDeCobro(fecha: string | Date) {
@@ -38,7 +40,7 @@ function cuentaBancaria(nombre: string) {
 
 export function mismaCuenta(a?: Cuenta, b?: Cuenta) {
   if (a?.tipo !== 'BANCO' || b?.tipo !== 'BANCO') return false;
-  if (a.id === b.id) return true;
+  if (cuentaDe(a.id) === cuentaDe(b.id)) return true;
   const cuenta = cuentaBancaria(a.nombre);
   return !!cuenta && cuenta === cuentaBancaria(b.nombre);
 }

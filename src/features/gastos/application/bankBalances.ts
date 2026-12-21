@@ -1,3 +1,4 @@
+import { cuentaDe, esPacificoCompartido, pacifico } from '../../../shared/utils/cuentaBancaria.js';
 import type { Prisma } from '@prisma/client';
 import { getEcuadorDateString } from '../../../shared/utils/dateOnly.js';
 import { balancePeriod, paymentInPeriod, type BalancePeriod } from './balanceRules.js';
@@ -58,10 +59,17 @@ export async function saldosPorMetodo(db: Prisma.TransactionClient, desde?: Date
   const periodo = desde && hasta
     ? await totales(db, omitidos, balancePeriod(getEcuadorDateString(desde), getEcuadorDateString(hasta)))
     : acumulado;
+  // Primero conciliar cheques, luego sumar los dos métodos una sola vez.
+  // Los flujos del período siguen separados para poder auditar cada canal.
+  const compartido = (Math.round(acumulado(pacifico.corriente).neto * 100)
+    + Math.round(acumulado(pacifico.cheques).neto * 100)) / 100;
   return metodos.map(m => {
     const importe = periodo(m.id);
     return {
-      ...m, saldoActual: acumulado(m.id).neto,
+      ...m, cuentaId: cuentaDe(m.id),
+      ...(esPacificoCompartido(m.id)
+        ? { cuentaNombre: pacifico.nombre, saldoActual: compartido, saldoMetodo: acumulado(m.id).neto }
+        : { saldoActual: acumulado(m.id).neto }),
       ingresosPeriod: importe.ingresos, egresosPeriod: importe.egresos, netoPeriod: importe.neto,
     };
   });

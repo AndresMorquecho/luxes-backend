@@ -434,7 +434,12 @@ export class ComprasController {
       }
 
       const data = await this.service.getMetodosPago(desdeDate, hastaLimit);
-      return this.ok(res, data);
+      // Las versiones anteriores suman saldoActual por método. Mantener su
+      // respuesta aditiva mientras haya pestañas con la aplicación anterior.
+      if (req.query.saldos === 'cuenta') return this.ok(res, data);
+      return this.ok(res, data.map(({ cuentaId, cuentaNombre, saldoMetodo, ...m }) => ({
+        ...m, saldoActual: saldoMetodo ?? m.saldoActual,
+      })));
     } catch (e) { return this.fail(res, e); }
   }
 
@@ -462,6 +467,7 @@ export class ComprasController {
       const prismaCode = e && typeof e === 'object' && 'code' in e
         ? String((e as { code?: string }).code)
         : '';
+      if (prismaCode === 'CUENTA_VINCULADA') return this.fail(res, e, 409);
       const isFkError = prismaCode === 'P2003' || prismaCode === 'P2014';
       if (isFkError) {
         return res.status(409).json({

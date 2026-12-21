@@ -20,6 +20,9 @@ export interface MetodoPagoData {
   activo: boolean;
   tipo: string;
   saldoActual?: number;
+  cuentaId?: string;
+  cuentaNombre?: string;
+  saldoMetodo?: number;
   ingresosPeriod?: number;
   egresosPeriod?: number;
   netoPeriod?: number;

@@ -20,8 +20,8 @@ const repo = new PrismaComprasAdapter(db);
 const ctrl = new GastosController();
 after(async () => { await db.$disconnect(); });
 
-async function consultar(ruta: 'listMovimientos' | 'previewCierre' | 'saveCierre', datos: object, status = 200) {
-  const req = (ruta === 'saveCierre' ? { body: datos } : { query: datos }) as Request;
+async function consultar(ruta: 'listMovimientos' | 'previewCierre' | 'saveCierre' | 'createTransferencia', datos: object, status = 200) {
+  const req = (ruta === 'saveCierre' || ruta === 'createTransferencia' ? { body: datos } : { query: datos }) as Request;
   const res = {
     status(n: number) { assert.equal(n, status); return this; },
     json(x: { data?: unknown; error?: unknown }) { return x.data ?? x.error; },
@@ -135,4 +135,98 @@ test('concilia en caja, movimientos y saldos, incluso en otro mes y con dos mét
   await verificar(despues, cheques.id, 0, -900, -900);
   const { usuario: autor, ...fila } = guardado;
   assert.deepEqual(await db.cierreCaja.findUnique({ where: { id: guardado.id } }), fila);
+});
+
+test('Pacífico consolida saldo, conserva los métodos del cheque y solo transfiere a otra cuenta', async t => {
+  const { pacifico } = await import('../../shared/utils/cuentaBancaria.js');
+  const { ComprasService } = await import('../../features/compras/application/services/ComprasService.js');
+  const { ComprasController } = await import('../../features/compras/infrastructure/adapters/http/comprasController.js');
+  const service = new ComprasService(repo);
+  const compras = new ComprasController(service);
+  const { corriente, cheques } = pacifico;
+  const ahorro = randomUUID();
+  const ref = randomUUID();
+  const usuario = await db.user.upsert({
+    where: { username: 'caja-qa' }, update: {},
+    create: { nombre: 'Caja QA', username: 'caja-qa', email: 'caja-qa@example.test', passwordHash: 'test', rol: 'Administrador' },
+  });
+  const ids = [corriente, cheques, ahorro];
+  const dia = '2097-03-02';
+  const fecha = new Date(dia);
+  const query = { desde: dia, hasta: dia };
+  // Los nombres del catálogo pueden cambiar sin romper el vínculo.
+  await db.metodoPago.createMany({ data: ids.map((id, i) => ({ id, tipo: 'BANCO', nombre: ref + ' ' + i })) });
+  const cierres: string[] = [];
+  const transferencias = [ref];
+  t.after(async () => {
+    await db.cierreCaja.deleteMany({ where: { id: { in: cierres } } });
+    await db.transferencia.deleteMany({ where: { id: { in: transferencias } } });
+    await db.ingreso.deleteMany({ where: { id: ref } });
+    await db.gasto.deleteMany({ where: { id: { in: [ref, ref + '-comision'] } } });
+    await db.ordenCompra.deleteMany({ where: { numero: ref } });
+    await db.proveedor.deleteMany({ where: { nombre: ref } });
+    await db.metodoPago.deleteMany({ where: { id: { in: ids } } });
+  });
+  const proveedor = await db.proveedor.create({ data: { nombre: ref } });
+  const oc = await db.ordenCompra.create({ data: {
+    numero: ref, proveedorId: proveedor.id, usuarioId: usuario.id, fecha, estado: 'aprobada', total: 50, subtotal: 50,
+  } });
+  const manual = await db.gasto.create({ data: {
+    id: ref, fecha, monto: 50, metodoPagoId: corriente, concepto: 'CHEQUE 901', proveedor: ref,
+  } });
+  const pago = { metodoPagoId: cheques, monto: 50, ordenCompraId: oc.id };
+  await db.chequeCompra.create({ data: {
+    ...pago, numeroCheque: '901', fechaEmision: fecha, fechaCobro: fecha, estado: 'PROCESADO', procesado: true,
+  } });
+  const abono = await db.abonoCompra.create({ data: { ...pago, fecha, referencia: 'Cobro Cheque N° 901' } });
+  await db.ingreso.create({ data: { id: ref, concepto: 'Ingreso', monto: 110.59, fecha, metodoPagoId: corriente } });
+  await db.gasto.create({ data: {
+    id: ref + '-comision', fecha, monto: 0.59, metodoPagoId: corriente, concepto: 'COMISION CHEQUE 901',
+  } });
+  const interna = await db.transferencia.create({ data: {
+    id: ref, fecha, monto: 0.18, origenMetodoId: corriente, destinoMetodoId: cheques,
+  } });
+  const enviar = (origenMetodoId: string, destinoMetodoId: string, status: number) => consultar('createTransferencia', {
+    origenMetodoId, destinoMetodoId, monto: 10, fecha: dia,
+  }, status);
+  assert.equal((await enviar(corriente, cheques, 400)).code, 'VALIDATION_ERROR');
+  assert.equal((await enviar(cheques, corriente, 400)).code, 'VALIDATION_ERROR');
+  assert.equal(await db.transferencia.count({ where: { origenMetodoId: { in: ids } } }), 1);
+  transferencias.push((await enviar(corriente, ahorro, 201)).id);
+  const res = { json: (j: any) => j.data.filter((m: any) => ids.includes(m.id)) } as Response;
+  const api = async (saldos?: string) => await compras.listMetodosPago({ query: { ...query, saldos } } as unknown as Request, res) as any;
+  const banco = await api('cuenta');
+  const fila = (id: string) => banco.find((m: any) => m.id === id);
+  for (const id of [corriente, cheques]) {
+    assert.equal(fila(id).cuentaId, corriente);
+    assert.equal(fila(id).saldoActual, 50);
+  }
+  assert.equal(fila(ahorro).saldoActual, 10);
+  assert.equal(fila(cheques).egresosPeriod, 50);
+  assert.equal(fila(corriente).egresosPeriod, 10.77);
+  assert.equal((await api()).reduce((s: number, m: any) => s + Math.round(m.saldoActual * 100), 0), 6000);
+  const agrupado = await consultar('listMovimientos', { ...query, cuentaId: corriente });
+  assert.equal(agrupado.kpi.balance, 50);
+  assert.equal(agrupado.movimientos.length, 6);
+  assert.equal((await consultar('listMovimientos', { ...query, metodoPagoId: cheques })).movimientos.length, 2);
+  assert.equal((await consultar('listMovimientos', { ...query, cuentaId: corriente, tipo: 'egreso' })).movimientos.length, 4);
+  await consultar('listMovimientos', { ...query, cuentaId: ahorro }, 400);
+  const preview = await consultar('previewCierre', query);
+  const guardado = await consultar('saveCierre', confirmar(preview), 201);
+  cierres.push(guardado.id);
+  const detalle = JSON.parse(guardado.metodosDetalle);
+  const filas = detalle.metodos.filter((m: any) => [corriente, cheques].includes(m.metodoPagoId));
+  assert.equal(filas.length, 1);
+  assert.equal(filas[0].saldoFinal, 50);
+  const item = detalle.seccionEgresos.items.find((m: any) => m.id === abono.id);
+  assert.equal(item.metodoPagoId, corriente);
+  assert.equal(item.metodoPagoOriginalId, cheques);
+  assert.equal(item.metodoPagoNombre, fila(cheques).nombre);
+  await assert.rejects(service.updateMetodoPago(cheques, { tipo: 'EFECTIVO' }), /bancarios/);
+  await assert.rejects(service.deleteMetodoPago(corriente), /comparte/);
+  await service.updateMetodoPago(cheques, { activo: false });
+  assert.equal((await api('cuenta')).find((m: any) => m.id === corriente).saldoActual, 50);
+  assert.deepEqual(await db.gasto.findUnique({ where: { id: ref } }), manual);
+  assert.deepEqual(await db.abonoCompra.findUnique({ where: { id: abono.id } }), abono);
+  assert.deepEqual(await db.transferencia.findUnique({ where: { id: ref } }), interna);
 });
