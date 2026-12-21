@@ -17,7 +17,7 @@ export function previousPeriod(period: BalancePeriod) {
 export async function dashboardCash(db: Prisma.TransactionClient, period: BalancePeriod) {
   const previous = previousPeriod(period);
   const both = balancePeriod(previous.desde, period.hasta);
-  const { payrollPayments, general, manual, conflictos } = await payrollCash(db, both);
+  const { payrollPayments, general, manual } = await payrollCash(db, both);
   const ingresos = await db.ingreso.findMany({
     where: { fecha: both.calendar }, select: { fecha: true, monto: true },
   });
@@ -93,10 +93,9 @@ export async function dashboardCash(db: Prisma.TransactionClient, period: Balanc
       pagosPeriodo: (categorias.get('Pagos de nómina') ?? 0) / 100,
       anticipos: (categorias.get('Anticipos separados') ?? 0) / 100,
       cruces: [...cruces.values()].sort((a,b) => a.pago.localeCompare(b.pago) || a.rol.localeCompare(b.rol)),
-      revisarCaja: origen.revisarCaja + conflictos.filter(g => paymentInPeriod(g.fecha, period)).length,
       ...(mensual && {
         neto: totales('netoRecibir'), pendiente: totales('pendiente'), excedente: totales('excedente'),
-        abonadoEnPeriodo, abonadoRol: totales('totalAbonado'), rolesPorRevisar: roles.filter(r => r.estadoPago === 'REVISAR').length,
+        abonadoEnPeriodo, abonadoRol: totales('totalAbonado'),
         otrosMeses: otherPaymentMonths(roles.flatMap(r => r.abonos), mes),
       }),
     },

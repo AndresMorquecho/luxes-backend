@@ -33,7 +33,7 @@ export async function payrollCash(db: Prisma.TransactionClient, period: BalanceP
   const posted = new Set(gastos.map(g => g.id));
   const manual: typeof gastos = [], general: typeof gastos = [];
   const payrollPayments: Payment[] = [];
-  // Solo enviar señales agregadas al panel, sin nombres, notas ni comprobantes.
+  // Las señales agregadas se reservan para el control interno de Balances.
   const coincidencias = new Map<string, { fecha: string; monto: number; cantidad: number }>();
   const avisos: { fecha: string; monto: number; motivo: string }[] = [];
   const registrar = (ab: typeof abonos[number], date: Date | string, monto: number) => {

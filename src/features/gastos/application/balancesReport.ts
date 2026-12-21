@@ -8,6 +8,16 @@ import { cashByRole, otherPaymentMonths, payrollCash } from './payrollCash.js';
 
 const MONTHS = ['ENE','FEB','MAR','ABR','MAY','JUN','JUL','AGO','SEP','OCT','NOV','DIC'];
 
+// Las señales de control interno no son hechos contables ni forman parte de la respuesta HTTP.
+export function balancesForDisplay(report: Awaited<ReturnType<typeof getBalancesReportData>>) {
+  const { revision, nomina, ...balance } = report;
+  const {
+    avisos, rolesPorRevisar, sinAdjunto, montoSinAdjunto, revisarCaja, conflictosCategoria,
+    ...nominaPublica
+  } = nomina;
+  return { ...balance, nomina: nominaPublica };
+}
+
 // Read-only report: no scheduler, reconciliation, or mutations.
 export async function getBalancesReportData(db: Prisma.TransactionClient, period: BalancePeriod) {
       // --- 1. INGRESOS Y VENTAS POR MEDIO DE CONSECUCIÓN (LUXES, REDES, VENDEDORES) ---

@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { balancePeriod, paymentInPeriod, paymentMonth, saleBalance, summarizeSurveys, roleCutoff } from '../../features/gastos/application/balanceRules.js';
-import { getBalancesReportData } from '../../features/gastos/application/balancesReport.js';
+import { balancesForDisplay, getBalancesReportData } from '../../features/gastos/application/balancesReport.js';
 const september = balancePeriod('2026-09-01','2026-09-30');
 test('calendar dates include September 1 and exclude October 1 without an Ecuador shift',()=>{
   assert.equal(september.calendar.gte.toISOString(),'2026-09-01T00:00:00.000Z');
@@ -71,7 +71,18 @@ test('los pagos de otros roles, anticipos, gastos manuales y compras se cuentan 
   assert.deepEqual(r.nomina.porMesRol, [{mes:'2026-08', cantidad:1, monto:120},{mes:'2026-09', cantidad:1, monto:20}]);
   assert.equal(r.nomina.conflictosCategoria,1);
   assert.deepEqual(r.nomina.avisos,[{fecha:'2026-09-15',monto:120,motivo:'El abono menciona tarjeta'}]);
-  assert.deepEqual(r.egresos.desglose, {
+  const vista = balancesForDisplay(r);
+  assert.ok(r.revision.conceptos.length > 0);
+  assert.ok(!('revision' in vista));
+  for (const campo of ['avisos','rolesPorRevisar','sinAdjunto','montoSinAdjunto','revisarCaja','conflictosCategoria']) {
+    assert.ok(campo in r.nomina);
+    assert.ok(!(campo in vista.nomina));
+  }
+  assert.deepEqual(vista.nomina.porMesRol, r.nomina.porMesRol);
+  assert.equal(vista.nomina.pendiente, r.nomina.pendiente);
+  assert.equal(vista.nomina.excedente, r.nomina.excedente);
+  assert.equal(vista.nomina.pendienteMarcadoPagado, r.nomina.pendienteMarcadoPagado);
+  assert.deepEqual(vista.egresos.desglose, {
     'Pagos de nómina':140, 'Anticipos separados':4, 'Compras (OC)':37,
     'Oficina':5, 'Otros gastos de personal':12, 'Proyectos':8, 'Mantenimiento':3,
   });

@@ -1,6 +1,6 @@
 import { dashboardCash, previousPeriod } from '../../../application/dashboardCash.js';
 import { balancePeriod, paymentInPeriod, roundMoney } from '../../../application/balanceRules.js';
-import { getBalancesReportData } from '../../../application/balancesReport.js';
+import { balancesForDisplay, getBalancesReportData } from '../../../application/balancesReport.js';
 import type { Request, Response } from 'express';
 import { prisma } from '../../../../../config/prismaClient.js';
 import { Prisma } from '@prisma/client';
@@ -2231,7 +2231,7 @@ export class GastosController {
     try {
       const data = await prisma.$transaction(async tx => {
         await tx.$executeRaw`SET TRANSACTION READ ONLY`;
-        return getBalancesReportData(tx, period);
+        return balancesForDisplay(await getBalancesReportData(tx, period));
       }, { isolationLevel: 'RepeatableRead', timeout: 30000 });
       return res.status(200).json({success:true,data});
     } catch (error) {

@@ -37,6 +37,8 @@ test('caja diaria y distribución incluyen el primer día, separan anticipos y e
   const r = await dashboardCash(db,balancePeriod('2026-09-01','2026-09-30'));
   assert.equal(r.totalIngresos,105);
   assert.equal(r.totalEgresos,182);
+  assert.ok(!('revisarCaja' in r.nomina));
+  assert.ok(!('rolesPorRevisar' in r.nomina));
   assert.equal(r.nomina.pagosPeriodo,150);
   assert.equal(r.nomina.anticipos,10);
   assert.deepEqual(r.nomina.cruces,[{pago:'2026-09',rol:'2026-08',monto:100},{pago:'2026-09',rol:'2026-09',monto:50}]);
