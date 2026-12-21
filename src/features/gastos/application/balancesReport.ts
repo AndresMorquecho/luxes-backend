@@ -121,7 +121,8 @@ export async function getBalancesReportData(db: Prisma.TransactionClient, period
         include: { metodoPago: true, proforma: { select: { fecha: true } } }
       })).filter(a => paymentInPeriod(a.fecha, period));
 
-      const clasificar = await clasificadorPeriodo(db, period);
+      const { general: allGastosGeneral, manual, payrollPayments, conflictos, avisos } = await payrollCash(db, period);
+      const clasificar = await clasificadorPeriodo(db, period, allGastosGeneral);
       const cajaEspecial = movimientosDeCaja();
       const ingresosPorMetodo: Record<string, number> = {};
 
@@ -148,8 +149,6 @@ export async function getBalancesReportData(db: Prisma.TransactionClient, period
       }
 
       // --- 6. GASTOS (DEVENGADOS) Y EGRESOS (PAGOS REALES) POR CATEGORÍA, MES Y SEMANA ---
-      const { general: allGastosGeneral, manual, payrollPayments, conflictos, avisos } = await payrollCash(db, period);
-
       const ocs = (await db.ordenCompra.findMany({
         where: { fecha: period.payments },
         include: { abonos: true, cuentaPorPagar: true, cheques: { select: { procesado: true, monto: true } } }

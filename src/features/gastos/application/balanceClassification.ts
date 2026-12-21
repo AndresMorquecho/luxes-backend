@@ -1,6 +1,8 @@
 import type { BalanceClasificacion, Prisma } from '@prisma/client';
 import { getEcuadorDateString } from '../../../shared/utils/dateOnly.js';
 import { expenseCategory, type BalancePeriod } from './balanceRules.js';
+import { candidatosDeCheque, gastosDeCheques, pagoCheque } from './automaticCheque.js';
+export { pagoCheque };
 
 // Una salida de caja puede ser un préstamo, una transferencia o la devolución
 // de un cobro en exceso. En esos casos no genera un nuevo gasto devengado.
@@ -59,14 +61,6 @@ export function crearClasificador(filas: BalanceClasificacion[], pagos: PagoComp
 
 // El asiento manual solo se omite si persiste el abono específico de la OC
 // y coincide con un único cheque procesado de la misma cuenta y proveedor.
-export const pagoCheque = {
-  metodoPago: { select: { nombre: true } },
-  ordenCompra: { select: {
-    estado: true, proveedor: { select: { nombre: true } },
-    cheques: { select: { numeroCheque: true, monto: true, metodoPagoId: true, procesado: true, estado: true } },
-  } },
-} as const;
-
 type PagoCompra = Prisma.AbonoCompraGetPayload<{ include: typeof pagoCheque }>;
 type GastoManual = Movimiento & { proveedor: string; concepto: string; metodoPagoId: string | null };
 const cuenta = (nombre: string) => nombre.replace(/\D/g, '');
@@ -88,15 +82,28 @@ export function coincideCheque(g: GastoManual, metodo: string, pago: PagoCompra)
     && cheques[0].procesado && cheques[0].estado === 'PROCESADO';
 }
 
-export async function clasificadorPeriodo(db: Prisma.TransactionClient, period: BalancePeriod) {
+export async function clasificadorPeriodo(
+  db: Prisma.TransactionClient, period: BalancePeriod, generales: (GastoManual & { createdAt: Date })[],
+) {
   const filas = await db.balanceClasificacion.findMany({ where: { fecha: period.calendar } });
-  const claves = filas.flatMap(f => f.abonoId && f.origen === 'gasto' ? [f.abonoId] : []);
-  // Consultar por ID aun en rangos cortos que solo incluyen la fecha del asiento manual.
-  const pagos = claves.length ? await db.abonoCompra.findMany({
-    where: { id: { in: claves } }, include: pagoCheque,
-  }) : [];
-  const metodos = claves.length ? await db.metodoPago.findMany({ select: { id: true, nombre: true } }) : [];
-  return crearClasificador(filas, pagos, metodos);
+  const gastos = filas.filter(f => f.origen === 'gasto');
+  const claves = gastos.flatMap(f => f.abonoId ? [f.abonoId] : []);
+  const candidatos = candidatosDeCheque(generales, new Set(gastos.map(g => g.movimientoId)));
+  const numeros = [...new Set(candidatos.values())];
+  // No restringir por fecha del abono. El gasto puede caer en otro corte.
+  const filtros: Prisma.AbonoCompraWhereInput[] = [];
+  if (claves.length) filtros.push({ id: { in: claves } });
+  if (numeros.length) filtros.push({ ordenCompra: { cheques: { some: { numeroCheque: { in: numeros } } } } });
+  if (!filtros.length) return crearClasificador(filas);
+
+  const pagos = await db.abonoCompra.findMany({ where: { OR: filtros }, include: pagoCheque });
+  const metodos = await db.metodoPago.findMany({ select: { id: true, nombre: true, tipo: true } });
+  const historico = crearClasificador(filas, pagos, metodos);
+  const automaticos = gastosDeCheques(candidatos, pagos, metodos);
+  return {
+    ...historico,
+    incluidoEnCompras: (g: GastoManual) => automaticos.has(g.id) || historico.incluidoEnCompras(g),
+  };
 }
 
 type Caja = { entradas: Record<string, number>; salidas: Record<string, number> };

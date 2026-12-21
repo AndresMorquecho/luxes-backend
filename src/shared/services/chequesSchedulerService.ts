@@ -1,3 +1,4 @@
+import { siguienteCobroDiario } from '../utils/cheque.js';
 import { processPurchaseCheque } from './compraPayments.js';
 import { prisma } from '../../config/prismaClient.js';
 import { sendPushToRole } from './pushNotificationService.js';
@@ -10,10 +11,11 @@ const fmt = (n: number) => '$' + Number(n || 0).toFixed(2).replace(/\B(?=(\d{3})
  * Verifica y procesa los cheques posfechados pendientes que hayan alcanzado su fecha de cobro.
  * Genera el egreso contable en banco y notifica al Administrador.
  */
-export async function procesarChequesVencidos(): Promise<void> {
+export async function procesarChequesVencidos(chequeId?: string): Promise<void> {
   try {
     const chequesVencidos = await (prisma as any).chequeCompra.findMany({
       where: {
+        ...(chequeId && { id: chequeId }),
         estado: 'PENDIENTE',
         procesado: false,
         fechaCobro: { lte: new Date() },
@@ -82,13 +84,8 @@ export function startChequesScheduler(): void {
   // 1. Verificación inicial al arrancar el servidor
   procesarChequesVencidos().catch((err) => console.error('[Cheques Initial Check Error]', err));
 
-  // 2. Programar verificación diaria a la medianoche (00:00:00)
-  const ahora = new Date();
-  const proximaMedianoche = new Date(ahora);
-  proximaMedianoche.setDate(proximaMedianoche.getDate() + 1);
-  proximaMedianoche.setHours(0, 0, 1, 0); // 00:00:01 AM
-
-  const msHastaMedianoche = proximaMedianoche.getTime() - ahora.getTime();
+  // Medianoche de Ecuador, independientemente de la zona del servidor.
+  const msHastaMedianoche = siguienteCobroDiario(new Date());
 
   setTimeout(() => {
     procesarChequesVencidos().catch((err) => console.error('[Cheques Midnight Check Error]', err));

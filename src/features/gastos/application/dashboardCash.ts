@@ -19,7 +19,7 @@ export async function dashboardCash(db: Prisma.TransactionClient, period: Balanc
   const previous = previousPeriod(period);
   const both = balancePeriod(previous.desde, period.hasta);
   const { payrollPayments, general, manual } = await payrollCash(db, both);
-  const clasificar = await clasificadorPeriodo(db, both);
+  const clasificar = await clasificadorPeriodo(db, both, general);
   const cajaEspecial = movimientosDeCaja();
   const ingresos = await db.ingreso.findMany({
     where: { fecha: both.calendar }, select: { id: true, fecha: true, monto: true, categoria: true, updatedAt: true },

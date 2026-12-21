@@ -7,7 +7,7 @@ import { dashboardCash } from '../../features/gastos/application/dashboardCash.j
 import { balancePeriod } from '../../features/gastos/application/balanceRules.js';
 
 const fecha = new Date('2026-11-05');
-const gasto = { id:'g', updatedAt:fecha, fecha, monto:100, categoria:'oficina', concepto:'PAGO DE CHEQUE 123', proveedor:'Ejemplo', metodoPagoId:'b' };
+const gasto = { id:'g', createdAt:fecha, updatedAt:fecha, fecha, monto:100, categoria:'oficina', concepto:'PAGO DE CHEQUE 123', proveedor:'Ejemplo', metodoPagoId:'b' };
 const fila = { origen:'gasto', movimientoId:'g', version:fecha, fecha, monto:new Prisma.Decimal(100), original:'oficina',
   categoria:'Cheque contabilizado en compras', abonoId:'ab', motivo:'Cheque 123', creadoEn:fecha };
 const metodos = [{ id:'b', nombre:'Banco 1000001 corriente' }];
@@ -15,7 +15,7 @@ const abono: Prisma.AbonoCompraGetPayload<{include: typeof pagoCheque}> = {
   id:'ab', monto:100, fecha:new Date('2026-11-03'), ordenCompraId:'o', metodoPagoId:'ch',
   referencia:'Cobro Cheque N° 123', registradoPorUserId:null, metodoPago:{nombre:'Banco 1000001 cheques'},
   ordenCompra: { estado:'aprobada', proveedor:{nombre:'Ejemplo - SA'},
-    cheques:[{numeroCheque:'123', procesado:true, monto:100, estado:'PROCESADO', metodoPagoId:'ch'}] },
+    cheques:[{numeroCheque:'123', fechaEmision:fecha, procesado:true, monto:100, estado:'PROCESADO', metodoPagoId:'ch'}] },
 };
 
 test('clasificar por versión, sin reinterpretar descripciones ni editar el original', () => {

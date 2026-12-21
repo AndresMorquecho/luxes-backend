@@ -182,3 +182,116 @@ test('concurrencia de anulación y cheque no crea egreso después de anular', as
     assert.equal(await db.abonoCompra.count({where:{ordenCompraId:f.order.id}}),1);
   }
 });
+
+test('cuenta manual con posfechado crea un solo abono al cobrar, aun con dos procesos', async () => {
+  const banco = await db.metodoPago.create({ data: { nombre: 'Banco ' + randomUUID(), tipo: 'BANCO' } });
+  const inicial = { metodoPagoId: banco.id, monto: 40, numeroCheque: '744', fechaCobro: '2099-03-10',
+    esChequePosfechado: true, referencia: 'Pago de material' };
+  const input = { usuarioId: user.id, concepto: 'Prueba posfechado', montoTotal: 100, abonoInicial: inicial };
+  for (const cambio of [{ numeroCheque: '  ' }, { fechaCobro: '' }, { monto: 101 }]) {
+    await assert.rejects(repo.createCuentaPorPagarManual({ ...input, abonoInicial: { ...inicial, ...cambio } }), /cheque/);
+  }
+  const cuenta = await repo.createCuentaPorPagarManual(input);
+  const where = { ordenCompraId: cuenta.ordenCompraId };
+  const cheque = await db.chequeCompra.findFirstOrThrow({ where });
+  assert.equal(cheque.estado, 'PENDIENTE');
+  assert.equal(cheque.fechaCobro.toISOString(), '2099-03-10T05:00:00.000Z');
+  assert.equal(cuenta.saldo, 100);
+  assert.equal(cuenta.montoPagado, 0);
+  assert.equal(await db.abonoCompra.count({ where }), 0);
+  await Promise.all([processPurchaseCheque(db, cheque.id), processPurchaseCheque(db, cheque.id)]);
+  const pagos = await db.abonoCompra.findMany({ where });
+  assert.equal(pagos.length, 1);
+  assert.equal(pagos[0].monto, 40);
+  assert.equal(pagos[0].referencia, 'Cobro Cheque N° 744 — Pago de material');
+  assert.equal((await db.cuentaPorPagar.findUniqueOrThrow({ where })).saldo, 60);
+  await assert.rejects(repo.createAbono({ ...where, metodoPagoId: banco.id, monto: 40, referencia: 'Cheque #744' }), /ya está/);
+  assert.equal(await db.abonoCompra.count({ where }), 1);
+
+  const vencida = await repo.createCuentaPorPagarManual({ ...input,
+    abonoInicial: { ...inicial, numeroCheque: '745', monto: 100, fechaCobro: '2020-01-01' } });
+  const vencido = await db.chequeCompra.findFirstOrThrow({ where: { ordenCompraId: vencida.ordenCompraId } });
+  assert.equal(vencida.saldo, 0);
+  assert.equal(vencido.procesado, true);
+  await processPurchaseCheque(db, vencido.id);
+  assert.equal(await db.abonoCompra.count({ where: { ordenCompraId: vencida.ordenCompraId } }), 1);
+
+  const directa = await repo.createCuentaPorPagarManual({ ...input, abonoInicial: { ...inicial, esChequePosfechado: false } });
+  assert.equal(directa.saldo, 60);
+  assert.equal(await db.abonoCompra.count({ where: { ordenCompraId: directa.ordenCompraId } }), 1);
+  assert.equal(await db.chequeCompra.count({ where: { ordenCompraId: directa.ordenCompraId } }), 0);
+});
+
+test('números completos en la misma orden, cuenta y monto, incluso con registros simultáneos', async () => {
+  const { order } = await fixture();
+  const titular = 'Banco ' + randomUUID() + ' - 1000001';
+  const banco = await db.metodoPago.create({ data: { nombre: titular + ' CORRIENTE', tipo: 'BANCO' } });
+  const alias = await db.metodoPago.create({ data: { nombre: titular + ' - CHEQUES', tipo: 'BANCO' } });
+  const data = { ordenCompraId: order.id, metodoPagoId: banco.id, monto: 20, fechaCobro: new Date('2099-03-10') };
+  const intentos = await Promise.allSettled([
+    repo.createChequeCompra({ ...data, numeroCheque: '123' }),
+    repo.createChequeCompra({ ...data, numeroCheque: '123', metodoPagoId: alias.id }),
+  ]);
+  assert.equal(intentos.filter(r => r.status === 'fulfilled').length, 1);
+  const where = { ordenCompraId: order.id };
+  const largo = await db.chequeCompra.findFirstOrThrow({ where });
+  await processPurchaseCheque(db, largo.id);
+  const corto = await repo.createChequeCompra({ ...data, numeroCheque: '12' });
+  await assert.rejects(repo.updateChequeCompra(corto.id, { numeroCheque: '123' }), /ya está/);
+  await processPurchaseCheque(db, corto.id);
+  assert.equal(await db.abonoCompra.count({ where }), 2);
+  await repo.createAbono({ ...where, metodoPagoId: banco.id, monto: 20, referencia: 'Cheque #145' });
+  const yaPagado = await repo.createChequeCompra({ ...data, metodoPagoId: alias.id, numeroCheque: '145' });
+  await processPurchaseCheque(db, yaPagado.id);
+  assert.equal(await db.abonoCompra.count({ where }), 3);
+  assert.equal((await db.cuentaPorPagar.findUniqueOrThrow({ where })).saldo, 40);
+});
+
+test('conciliación de Gastos y Compras entre meses sin modificar el historial en PostgreSQL', async () => {
+  const { getBalancesReportData } = await import('../../features/gastos/application/balancesReport.js');
+  const { dashboardCash } = await import('../../features/gastos/application/dashboardCash.js');
+  const { balancePeriod } = await import('../../features/gastos/application/balanceRules.js');
+  const rollback = new Error('fin de la prueba local');
+  await assert.rejects(db.$transaction(async tx => {
+    const proveedor = await tx.proveedor.create({ data: { nombre: 'Proveedor - G S.A' } });
+    const banco = await tx.metodoPago.create({ data: { nombre: 'Cuenta ' + randomUUID(), tipo: 'BANCO' } });
+    const base = { monto: 100.25, metodoPagoId: banco.id };
+    const fecha = new Date('2098-01-31');
+    const fechaCobro = new Date('2098-02-02T03:30:00Z');
+    async function verificar(desde: string, hasta: string, caja: number, devengo: number) {
+      const p = balancePeriod(desde, hasta);
+      const r = await getBalancesReportData(tx, p);
+      const d = await dashboardCash(tx, p);
+      assert.equal(d.totalEgresos, caja);
+      assert.equal((r.egresos.porMes.ENE || 0) + (r.egresos.porMes.FEB || 0), caja);
+      assert.equal((r.gastosDevengados.porMes.ENE || 0) + (r.gastosDevengados.porMes.FEB || 0), devengo);
+      return d;
+    }
+    const ambos = (caja: number, devengo: number) => verificar('2098-01-31', '2098-02-01', caja, devengo);
+    const gasto = await tx.gasto.create({ data: { ...base, fecha, id: randomUUID(), concepto: 'DCTO CHEQUE 155',
+      proveedor: 'Proveedor', categoria: 'oficina' } });
+    await ambos(100.25, 100.25);
+    const oc = await tx.ordenCompra.create({ data: { usuarioId: user.id, proveedorId: proveedor.id, fecha,
+      numero: randomUUID(), estado: 'aprobada', total: 200.50, subtotal: 200.50 } });
+    const registro = { ...base, ordenCompraId: oc.id };
+    const primero = await tx.chequeCompra.create({ data: { ...registro, numeroCheque: '155', fechaEmision: fecha, fechaCobro } });
+    await ambos(100.25, 300.75);
+    await tx.chequeCompra.update({ where: { id: primero.id }, data: { procesado: true, estado: 'PROCESADO' } });
+    const abono = await tx.abonoCompra.create({ data: { ...registro, fecha: fechaCobro, referencia: 'Cobro Cheque N° 155 — Factura 1' } });
+    await ambos(100.25, 200.50);
+    await verificar('2098-01-31', '2098-01-31', 0, 200.50);
+    const febrero = await verificar('2098-02-01', '2098-02-01', 100.25, 0);
+    assert.equal(febrero.totalEgresosPrev, 0);
+    await tx.chequeCompra.create({ data: { ...registro, numeroCheque: '156', fechaEmision: fecha, fechaCobro,
+      procesado: true, estado: 'PROCESADO' } });
+    await tx.abonoCompra.create({ data: { ...registro, fecha: fechaCobro, referencia: 'Cobro Cheque N° 156' } });
+    await ambos(200.50, 200.50);
+    await tx.gasto.create({ data: { ...base, fecha, id: randomUUID(), concepto: 'PAGO DE CHEQUE 156', proveedor: 'Proveedor' } });
+    const d = await ambos(200.50, 200.50);
+    assert.equal(d.gastosIncluidosEnCompras.length, 2);
+    assert.deepEqual(await tx.gasto.findUnique({ where: { id: gasto.id } }), gasto);
+    assert.deepEqual(await tx.abonoCompra.findUnique({ where: { id: abono.id } }), abono);
+    assert.equal(await tx.balanceClasificacion.count({ where: { movimientoId: gasto.id } }), 0);
+    throw rollback;
+  }, { timeout: 20000 }), e => e === rollback);
+});

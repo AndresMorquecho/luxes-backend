@@ -28,7 +28,7 @@ export async function payrollCash(db: Prisma.TransactionClient, period: BalanceP
       { fecha: period.calendar },
       { id: { in: inPeriod.map(a => a.id).filter(Boolean) } },
     ] },
-    select: { id: true, fecha: true, monto: true, categoria: true, concepto: true, updatedAt: true, proveedor: true, metodoPagoId: true },
+    select: { id: true, fecha: true, monto: true, categoria: true, concepto: true, createdAt: true, updatedAt: true, proveedor: true, metodoPagoId: true },
   });
   const posted = new Set(gastos.map(g => g.id));
   const manual: typeof gastos = [], general: typeof gastos = [];

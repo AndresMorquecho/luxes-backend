@@ -1,3 +1,4 @@
+import { fechaDeCobro } from '../../../../shared/utils/cheque.js';
 import type { RecepcionInput, AnulacionInput } from '../../domain/types/CompraLifecycle.js';
 import type {
   ComprasRepositoryPort,
@@ -352,7 +353,7 @@ export class ComprasService {
     if (!input.monto || input.monto <= 0) throw new Error('El monto del cheque debe ser mayor a 0.');
     if (!input.fechaCobro) throw new Error('Se requiere la fecha de cobro/emisión del cheque.');
 
-    const fechaCobroDate = new Date(input.fechaCobro);
+    const fechaCobroDate = fechaDeCobro(input.fechaCobro);
     if (isNaN(fechaCobroDate.getTime())) throw new Error('La fecha de cobro no es válida.');
 
     return this.repo.createChequeCompra({
@@ -375,7 +376,7 @@ export class ComprasService {
     if (!id) throw new Error('ID de cheque inválido.');
     let fechaCobroDate: Date | undefined = undefined;
     if (data.fechaCobro) {
-      fechaCobroDate = new Date(data.fechaCobro);
+      fechaCobroDate = fechaDeCobro(data.fechaCobro);
       if (isNaN(fechaCobroDate.getTime())) throw new Error('La fecha de cobro no es válida.');
     }
     return this.repo.updateChequeCompra(id, {

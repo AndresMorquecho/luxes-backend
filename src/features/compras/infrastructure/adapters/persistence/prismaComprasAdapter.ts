@@ -1,4 +1,5 @@
-import { addPurchasePayment, processPurchaseCheque, syncPurchaseBalance } from '../../../../../shared/services/compraPayments.js';
+import { fechaDeCobro } from '../../../../../shared/utils/cheque.js';
+import { addPurchasePayment, processPurchaseCheque, syncPurchaseBalance, validarChequeUnico } from '../../../../../shared/services/compraPayments.js';
 import { lockOrder } from './compraLifecycle.js';
 import { receiveOrder, createRoll, cancellationPreview, cancelOrder, type RecepcionInput, type AnulacionInput } from './compraLifecycle.js';
 import { PrismaClient } from '@prisma/client';
@@ -850,27 +851,23 @@ export class PrismaComprasAdapter implements ComprasRepositoryPort {
       await lockOrder(tx, input.ordenCompraId);
       const order = await tx.ordenCompra.findUniqueOrThrow({ where: { id: input.ordenCompraId } });
       if (order.estado === 'anulada') throw new Error('No se pueden emitir cheques para una orden anulada.');
-    const row = await tx.chequeCompra.create({
-      data: {
-        ordenCompraId: input.ordenCompraId,
-        metodoPagoId: input.metodoPagoId,
-        numeroCheque: input.numeroCheque,
-        monto: input.monto,
-        fechaCobro: input.fechaCobro,
-        referencia: input.referencia || `Cheque N° ${input.numeroCheque}`,
-        registradoPorUserId: input.registradoPorUserId || null,
-        estado: 'PENDIENTE',
-        procesado: false,
-        notificado: false,
-      },
-      include: {
-        ordenCompra: { include: { proveedor: true } },
-        metodoPago: true,
-        registradoPor: { select: { id: true, nombre: true } },
-      },
-    });
-
-      return row;
+      await validarChequeUnico(tx, input.ordenCompraId, input.metodoPagoId, input.numeroCheque);
+      return tx.chequeCompra.create({
+        data: {
+          ordenCompraId: input.ordenCompraId,
+          metodoPagoId: input.metodoPagoId,
+          numeroCheque: input.numeroCheque,
+          monto: input.monto,
+          fechaCobro: input.fechaCobro,
+          referencia: input.referencia || `Cheque N° ${input.numeroCheque}`,
+          registradoPorUserId: input.registradoPorUserId || null,
+        },
+        include: {
+          ordenCompra: { include: { proveedor: true } },
+          metodoPago: true,
+          registradoPor: { select: { id: true, nombre: true } },
+        },
+      });
     });
 
     // Activar el worker inmediatamente por si la fecha asignada ya venció/hoy
@@ -907,6 +904,7 @@ export class PrismaComprasAdapter implements ComprasRepositoryPort {
       const cheque = await tx.chequeCompra.findUniqueOrThrow({ where: { id }, include: { ordenCompra: true } });
       if (cheque.procesado || cheque.estado !== 'PENDIENTE' || cheque.ordenCompra.estado === 'anulada') throw new Error('Solo se pueden editar cheques pendientes de órdenes vigentes.');
       if (data.monto !== undefined && (!Number.isFinite(data.monto) || data.monto <= 0)) throw new Error('El monto debe ser mayor a cero.');
+      await validarChequeUnico(tx, ref.ordenCompraId, data.metodoPagoId ?? cheque.metodoPagoId, data.numeroCheque ?? cheque.numeroCheque, id);
       return tx.chequeCompra.update({ where: { id }, data, include: {
         ordenCompra: { include: { proveedor: true } }, metodoPago: true,
         registradoPor: { select: { id: true, nombre: true } },
@@ -992,6 +990,24 @@ export class PrismaComprasAdapter implements ComprasRepositoryPort {
       abonoInicial,
     } = input;
 
+    // Un posfechado se paga al procesarse. Nunca crear simultáneamente
+    // un abono al emitirlo y un cheque pendiente por el mismo importe.
+    const inicial = Number(abonoInicial?.monto ?? 0);
+    const posfechado = abonoInicial?.esChequePosfechado;
+    if (posfechado && (!abonoInicial.metodoPagoId || !abonoInicial.numeroCheque?.trim() ||
+        !abonoInicial.fechaCobro || !Number.isFinite(fechaDeCobro(abonoInicial.fechaCobro).getTime()) ||
+        !Number.isFinite(inicial) || inicial <= 0 || inicial > montoTotal)) {
+      throw new Error('Comprueba la cuenta, el número, el importe y la fecha de cobro del cheque.');
+    }
+    const cheque = posfechado ? {
+      metodoPagoId: abonoInicial.metodoPagoId,
+      numeroCheque: abonoInicial.numeroCheque!.trim(),
+      monto: inicial,
+      fechaCobro: fechaDeCobro(abonoInicial.fechaCobro!),
+      referencia: abonoInicial.referencia || null,
+      registradoPorUserId: usuarioId,
+    } : undefined;
+
     // 1. Obtener o crear proveedor si es nombre manual
     let finalProveedorId = proveedorId && proveedorId.trim() !== '' ? proveedorId : null;
     if (!finalProveedorId && proveedorNombreManual && proveedorNombreManual.trim() !== '') {
@@ -1020,7 +1036,7 @@ export class PrismaComprasAdapter implements ComprasRepositoryPort {
     const fechaEmisionDate = fechaEmision ? new Date(fechaEmision) : new Date();
     const fechaVencimientoDate = fechaVencimiento ? new Date(fechaVencimiento) : null;
 
-    const abonoMonto = (abonoInicial && Number(abonoInicial.monto) > 0) ? Number(abonoInicial.monto) : 0;
+    const abonoMonto = !cheque && inicial > 0 ? inicial : 0;
     const initialSaldo = Math.max(0, montoTotal - abonoMonto);
     const initialEstado = initialSaldo <= 0 ? 'pagado' : abonoMonto > 0 ? 'parcial' : 'pendiente';
     const estadoPagoOrden = initialEstado === 'pendiente' ? 'sin_pagar' : initialEstado;
@@ -1036,6 +1052,13 @@ export class PrismaComprasAdapter implements ComprasRepositoryPort {
         impuesto: 0,
         total: montoTotal,
         concepto: concepto || 'Cuenta por pagar manual',
+        cheques: cheque ? { create: cheque } : undefined,
+        abonos: abonoMonto > 0 && abonoInicial?.metodoPagoId ? { create: {
+          metodoPagoId: abonoInicial.metodoPagoId,
+          monto: abonoMonto,
+          referencia: abonoInicial.referencia || 'Abono inicial al registrar cuenta',
+          registradoPorUserId: usuarioId,
+        } } : undefined,
         notas: notas || null,
         estado: 'aprobada',
         estadoPago: estadoPagoOrden,
@@ -1063,35 +1086,14 @@ export class PrismaComprasAdapter implements ComprasRepositoryPort {
       include: {
         cuentaPorPagar: true,
         proveedor: true,
+        cheques: { select: { id: true } },
       },
     });
 
-    // 4. Registrar Abono / Cheque si se especificó abonoInicial
-    if (abonoMonto > 0 && abonoInicial?.metodoPagoId) {
-      await this.prisma.abonoCompra.create({
-        data: {
-          ordenCompraId: orden.id,
-          metodoPagoId: abonoInicial.metodoPagoId,
-          monto: abonoMonto,
-          referencia: abonoInicial.referencia || 'Abono inicial al registrar cuenta',
-          registradoPorUserId: usuarioId,
-        },
-      });
-
-      if (abonoInicial.esChequePosfechado && abonoInicial.numeroCheque && abonoInicial.fechaCobro) {
-        await this.prisma.chequeCompra.create({
-          data: {
-            ordenCompraId: orden.id,
-            metodoPagoId: abonoInicial.metodoPagoId,
-            numeroCheque: abonoInicial.numeroCheque,
-            monto: abonoMonto,
-            fechaCobro: new Date(abonoInicial.fechaCobro),
-            referencia: abonoInicial.referencia || null,
-            registradoPorUserId: usuarioId,
-            estado: 'PENDIENTE',
-          },
-        });
-      }
+    if (cheque && cheque.fechaCobro <= new Date()) {
+      // La orden ya quedó guardada. Reutilizar el mismo procesador con
+      // reintento automático sin procesar otras órdenes ni provocar un reenvío.
+      await procesarChequesVencidos(orden.cheques[0].id);
     }
 
     const createdCxP = await this.prisma.cuentaPorPagar.findUnique({
