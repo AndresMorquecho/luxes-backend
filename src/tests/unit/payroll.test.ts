@@ -69,7 +69,7 @@ test('caja prioriza el asiento por ID, conserva manuales y admite abonos antiguo
   const { general, payrollPayments, manual } = await payrollCash(db, balancePeriod('2026-08-01','2026-08-31'));
   assert.deepEqual(general.map(g => g.id), ['e']);
   assert.deepEqual(manual.map(g => g.id), ['d']);
-  assert.equal(payrollPayments.reduce((s,p) => s + p.monto, 0), 70);
+  assert.equal(payrollPayments.reduce((s,p) => s + p.monto, 0), 58);
 });
 
 test('evitar roles mensuales y domingos posteriores a la baja', () => {

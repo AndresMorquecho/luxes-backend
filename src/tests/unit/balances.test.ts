@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { balancePeriod, paymentInPeriod, paymentMonth, saleBalance, summarizeSurveys } from '../../features/gastos/application/balanceRules.js';
+import { balancePeriod, paymentInPeriod, paymentMonth, saleBalance, summarizeSurveys, roleCutoff } from '../../features/gastos/application/balanceRules.js';
 import { getBalancesReportData } from '../../features/gastos/application/balancesReport.js';
 const september = balancePeriod('2026-09-01','2026-09-30');
 test('calendar dates include September 1 and exclude October 1 without an Ecuador shift',()=>{
@@ -38,6 +38,50 @@ test('actual survey categories sum to completed responses and each project count
   const rows=[good,good,phase('b',{completada:true,calificacionGeneral:3,fecha:'2026-09-15'}),phase('c',{completada:true,calificacionGeneral:2,fechaRespuesta:'2026-10-01T04:59:59Z'})];
   assert.deepEqual(summarizeSurveys(rows,september),{totalEncuestas:3,satisfechos:1,neutros:1,inconformes:1});
 });
+test('saldo al corte por rol conserva excedentes y abonos posteriores', () => {
+  const pagado = roleCutoff(100, [
+    { fecha:'2026-08-31', monto:10 }, { fecha:'2026-09-29', monto:70 },
+    { fecha:'2026-10-01T04:59:59Z', monto:2 }, { fecha:'2026-10-01T05:00:00Z', monto:17 },
+  ], september);
+  assert.deepEqual(pagado, { antes:10, dentro:72, despues:17, sinFecha:0, pendiente:18, excedente:0 });
+  const otro = roleCutoff(40, [{ fecha:'2026-09-15', monto:45 }], september);
+  assert.equal(otro.excedente, 5);
+  assert.equal(pagado.pendiente + otro.pendiente, 18);
+});
+
+test('los pagos de otros roles, anticipos, gastos manuales y compras se cuentan una vez', async () => {
+  const fecha = new Date('2026-09-15');
+  const empty = { findMany: async () => [] };
+  const gastos = [
+    {id:'a', categoria:'nomina', monto:120}, {id:'b', categoria:'nomina', monto:20},
+    {id:'c', categoria:'oficina', monto:5}, {id:'d', categoria:'recursos_humanos', monto:12},
+    {id:'e', categoria:'proyecto', monto:8}, {id:'f', categoria:'mantenimiento', monto:3},
+  ].map(g => ({...g, fecha, concepto:'NÓMINA'}));
+  const orden = { fecha, total:40, estado:'aprobada', cheques:[], abonos:[{fecha,monto:10},{fecha:new Date('2026-10-03'),monto:30}] };
+  const db:any = {
+    proforma:empty, proyecto:{...empty,groupBy:async()=>[]}, proyectoFase:empty, ingreso:empty, abonoProforma:empty,
+    gasto:{findMany:async()=>gastos}, ordenCompra:{findMany:async()=>[orden,{...orden,estado:'anulada',abonos:[{fecha,monto:2}]}]},
+    abonoCompra:{findMany:async()=>[{fecha,monto:10,ordenCompra:orden},{fecha,monto:2,ordenCompra:orden},{fecha,monto:25,ordenCompra:{fecha:new Date('2026-08-15')}}]},
+    nominaRegistro:{findMany:async(args:any)=>args.select ? [
+      {fechaFin:new Date('2026-08-31'),abonos:[{id:'a',fecha,monto:120,observaciones:'Pago DE TARJETA personal'}]},
+      {fechaFin:fecha,abonos:[{id:'b',fecha,monto:20},{id:'c',fecha,monto:5}]},
+    ] : []}, egreso:{findMany:async()=>[{fecha,monto:4}]},
+  };
+  const r = await getBalancesReportData(db,september);
+  assert.deepEqual(r.nomina.porMesRol, [{mes:'2026-08', cantidad:1, monto:120},{mes:'2026-09', cantidad:1, monto:20}]);
+  assert.equal(r.nomina.conflictosCategoria,1);
+  assert.deepEqual(r.nomina.avisos,[{fecha:'2026-09-15',monto:120,motivo:'El abono menciona tarjeta'}]);
+  assert.deepEqual(r.egresos.desglose, {
+    'Pagos de nómina':140, 'Anticipos separados':4, 'Compras (OC)':37,
+    'Oficina':5, 'Otros gastos de personal':12, 'Proyectos':8, 'Mantenimiento':3,
+  });
+  assert.equal(r.egresos.porMes.SEP,209);
+  assert.equal(r.gastosDevengados.porMes.SEP,68);
+  assert.deepEqual(r.cuentasPorPagar.SEP,{total:40,pagado:10,pendiente:30});
+  assert.equal(r.comprasDetalle.deOtrasOrdenes,25);
+  assert.equal(r.comprasDetalle.abonosAnuladas,2);
+});
+
 test('payroll cash flow follows payment date and only advances count as cash expenses',async()=>{
   const empty={findMany:async()=>[]};
   const db:any={proforma:empty,proyecto:{...empty,groupBy:async()=>[]},proyectoFase:empty,ingreso:empty,abonoProforma:empty,gasto:empty,ordenCompra:empty,abonoCompra:empty,

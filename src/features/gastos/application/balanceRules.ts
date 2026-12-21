@@ -30,6 +30,35 @@ export function saleBalance(sale: Sale, period: BalancePeriod) {
   return { included, total, paid, pendiente: roundMoney(Math.max(0,total-paid)) };
 }
 
+
+// Cada rol conserva su saldo. Un excedente no cancela la deuda de otra quincena.
+export function roleCutoff(neto: number, abonos: { fecha: string; monto: number }[], period: BalancePeriod) {
+  let antes = 0, dentro = 0, despues = 0, sinFecha = 0;
+  for (const a of abonos) {
+    const fecha = getEcuadorDateString(a.fecha);
+    const cents = Math.round(a.monto * 100);
+    if (!fecha) sinFecha += cents;
+    else if (fecha < period.desde) antes += cents;
+    else if (fecha > period.hasta) despues += cents;
+    else dentro += cents;
+  }
+  const saldo = Math.round(neto * 100) - antes - dentro;
+  return {
+    antes: antes / 100, dentro: dentro / 100, despues: despues / 100, sinFecha: sinFecha / 100,
+    pendiente: Math.max(0, saldo) / 100, excedente: Math.max(0, -saldo) / 100,
+  };
+}
+
+const categorias = new Map([
+  ['vehiculos', 'Vehículos'], ['redes_y_programas', 'Redes y Programas'],
+  ['servicios', 'Servicios Básicos'], ['oficina', 'Oficina'], ['logistica', 'Logística'],
+  ['mantenimiento', 'Mantenimiento'], ['proyecto', 'Proyectos'], ['varios', 'Varios'],
+]);
+export function expenseCategory(key: string) {
+  const cat = key.trim().toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '');
+  return categorias.get(cat) ?? 'Varios';
+}
+
 export function summarizeSurveys(phases: { proyectoId: string; datos: string }[], period: BalancePeriod) {
   const responses = new Map<string,{rating:number;date:string}>();
   for (const phase of phases) {

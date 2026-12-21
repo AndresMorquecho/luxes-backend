@@ -1,9 +1,10 @@
 import type { Prisma } from '@prisma/client';
 import { getEcuadorDateString } from '../../../shared/utils/dateOnly.js';
-import { type BalancePeriod, paymentInPeriod, paymentMonth, saleBalance, summarizeSurveys, roundMoney } from './balanceRules.js';
+import { type BalancePeriod, paymentInPeriod, paymentMonth, saleBalance, summarizeSurveys, roundMoney, roleCutoff, expenseCategory } from './balanceRules.js';
+import { balanceChecks } from './balanceChecks.js';
 import { calcularRol } from '../../nomina/application/payrollCalculation.js';
 import { leerRoles } from '../../nomina/application/payrollRead.js';
-import { payrollCash } from './payrollCash.js';
+import { cashByRole, payrollCash } from './payrollCash.js';
 
 const MONTHS = ['ENE','FEB','MAR','ABR','MAY','JUN','JUL','AGO','SEP','OCT','NOV','DIC'];
 
@@ -132,12 +133,12 @@ export async function getBalancesReportData(db: Prisma.TransactionClient, period
       }
 
       // --- 6. GASTOS (DEVENGADOS) Y EGRESOS (PAGOS REALES) POR CATEGORÍA, MES Y SEMANA ---
-      const { general: allGastosGeneral, manual, payrollPayments } = await payrollCash(db, period);
+      const { general: allGastosGeneral, manual, payrollPayments, conflictos, avisos } = await payrollCash(db, period);
 
-      const ocs = await db.ordenCompra.findMany({
-        where: { fecha: period.calendar },
-        include: { abonos: true, cuentaPorPagar: true }
-      });
+      const ocs = (await db.ordenCompra.findMany({
+        where: { fecha: period.payments },
+        include: { abonos: true, cuentaPorPagar: true, cheques: { select: { procesado: true, monto: true } } }
+      })).filter(oc => paymentInPeriod(oc.fecha, period));
 
       const nominas = await leerRoles(db, { fechaFin: period.calendar });
 
@@ -164,7 +165,9 @@ export async function getBalancesReportData(db: Prisma.TransactionClient, period
       const nominaPorRol: Record<string, number> = {};
       let totalIess = 0;
 
-      let abonadoRol = 0, abonadoFueraPeriodo = 0, pendiente = 0, excedente = 0;
+      let abonadoRol = 0, pendiente = 0, excedente = 0;
+      let abonadoAntes = 0, abonadoEnPeriodo = 0, abonadoDespues = 0, sinFecha = 0;
+      let pendienteCorte = 0, excedenteCorte = 0, rolesPorRevisar = 0, pendienteMarcadoPagado = 0;
       for (const n of nominas) {
         const cp = calcularRol(n);
         const costoLaboral = cp.netoRecibir;
@@ -173,10 +176,15 @@ export async function getBalancesReportData(db: Prisma.TransactionClient, period
         abonadoRol = roundMoney(abonadoRol + cp.totalAbonado);
         pendiente = roundMoney(pendiente + cp.pendiente);
         excedente = roundMoney(excedente + cp.excedente);
-        for (const a of cp.abonos) {
-          if (getEcuadorDateString(a.fecha) && !paymentInPeriod(a.fecha, period))
-            abonadoFueraPeriodo = roundMoney(abonadoFueraPeriodo + a.monto);
-        }
+        const corte = roleCutoff(costoLaboral, cp.abonos, period);
+        abonadoAntes = roundMoney(abonadoAntes + corte.antes);
+        abonadoEnPeriodo = roundMoney(abonadoEnPeriodo + corte.dentro);
+        abonadoDespues = roundMoney(abonadoDespues + corte.despues);
+        sinFecha = roundMoney(sinFecha + corte.sinFecha);
+        pendienteCorte = roundMoney(pendienteCorte + corte.pendiente);
+        excedenteCorte = roundMoney(excedenteCorte + corte.excedente);
+        if (cp.estadoPago === 'REVISAR') rolesPorRevisar++;
+        if (n.estado === 'PAGADO') pendienteMarcadoPagado = roundMoney(pendienteMarcadoPagado + cp.pendiente);
         if (costoLaboral !== 0) {
           const role = cp.nombreEmpleado;
           nominaPorRol[role] = roundMoney((nominaPorRol[role] || 0) + costoLaboral);
@@ -199,31 +207,27 @@ export async function getBalancesReportData(db: Prisma.TransactionClient, period
 
       for (const oc of ocs) {
         if (['anulada','cancelada','rechazada'].includes(oc.estado)) continue;
-        gastosPorTipo['Compras (OC)'] += Number(oc.total);
-
-        const f = new Date(oc.fecha);
-        const MONTHS_UTC = ['ENE','FEB','MAR','ABR','MAY','JUN','JUL','AGO','SEP','OCT','NOV','DIC'];
-        const monthLabel = MONTHS_UTC[f.getUTCMonth()];
-        gastosPorMes[monthLabel] = (gastosPorMes[monthLabel] || 0) + Number(oc.total);
+        const importe = roundMoney(Number(oc.total));
+        gastosPorTipo['Compras (OC)'] = roundMoney(gastosPorTipo['Compras (OC)'] + importe);
+        const f = new Date(getEcuadorDateString(oc.fecha));
+        const monthLabel = MONTHS[f.getUTCMonth()];
+        gastosPorMes[monthLabel] = (gastosPorMes[monthLabel] || 0) + importe;
 
         const day = f.getUTCDate();
-        if (day <= 7) gastosPorSemana['Semana 1'] += Number(oc.total);
-        else if (day <= 14) gastosPorSemana['Semana 2'] += Number(oc.total);
-        else if (day <= 21) gastosPorSemana['Semana 3'] += Number(oc.total);
-        else if (day <= 28) gastosPorSemana['Semana 4'] += Number(oc.total);
-        else gastosPorSemana['Semana 5'] += Number(oc.total);
+        if (day <= 7) gastosPorSemana['Semana 1'] += importe;
+        else if (day <= 14) gastosPorSemana['Semana 2'] += importe;
+        else if (day <= 21) gastosPorSemana['Semana 3'] += importe;
+        else if (day <= 28) gastosPorSemana['Semana 4'] += importe;
+        else gastosPorSemana['Semana 5'] += importe;
       }
 
-      for (const g of [...allGastosGeneral, ...manual]) {
-        const cat = (g.categoria || '').toLowerCase();
-        let targetCat = manual.includes(g) ? 'Otros gastos de personal' : 'Varios';
-        if (cat === 'vehiculos') targetCat = 'Vehículos';
-        else if (cat === 'redes_y_programas') targetCat = 'Redes y Programas';
-        else if (cat === 'servicios') targetCat = 'Servicios Básicos';
-        else if (cat === 'oficina') targetCat = 'Oficina';
-        else if (cat === 'logistica') targetCat = 'Logística';
-
-        gastosPorTipo[targetCat] = (gastosPorTipo[targetCat] || 0) + Number(g.monto);
+      const otrosPorTipo: Record<string, number> = {};
+      const gastosDirectos = [...allGastosGeneral, ...manual];
+      const manuales = new Set(manual);
+      for (const g of gastosDirectos) {
+        const targetCat = manuales.has(g) ? 'Otros gastos de personal' : expenseCategory(g.categoria);
+        otrosPorTipo[targetCat] = roundMoney((otrosPorTipo[targetCat] || 0) + Number(g.monto));
+        gastosPorTipo[targetCat] = otrosPorTipo[targetCat];
 
         const f = new Date(g.fecha);
         const MONTHS_UTC = ['ENE','FEB','MAR','ABR','MAY','JUN','JUL','AGO','SEP','OCT','NOV','DIC'];
@@ -239,24 +243,27 @@ export async function getBalancesReportData(db: Prisma.TransactionClient, period
       }
 
       const abonosCompra = (await db.abonoCompra.findMany({
-        where: { fecha: period.payments }
+        where: { fecha: period.payments },
+        include: { ordenCompra: { select: { fecha: true } } }
       })).filter(a => paymentInPeriod(a.fecha, period));
 
       const egresosAnticipos = await db.egreso.findMany({
         where: { tipo: 'ANTICIPO', fecha: period.calendar }
       });
 
-      const egresosPorTipo: Record<string, number> = {
-        'Nómina y Anticipos': egresosAnticipos.reduce((sum, e) => sum + Number(e.monto), 0),
-        'Compras (OC)': abonosCompra.reduce((sum, a) => sum + Number(a.monto), 0),
-        'Vehículos': allGastosGeneral.filter(g => g.categoria === 'vehiculos').reduce((sum, g) => sum + Number(g.monto), 0),
-        'Redes y Programas': allGastosGeneral.filter(g => g.categoria === 'redes_y_programas').reduce((sum, g) => sum + Number(g.monto), 0),
-        'Otros Egresos': allGastosGeneral.filter(g => !['vehiculos', 'redes_y_programas'].includes(g.categoria || '')).reduce((sum, g) => sum + Number(g.monto), 0)
-      };
-
-      const anticipos = roundMoney(egresosPorTipo['Nómina y Anticipos']);
       const pagosPeriodo = roundMoney(payrollPayments.reduce((s, p) => s + p.monto, 0));
-      egresosPorTipo['Nómina y Anticipos'] = roundMoney(anticipos + pagosPeriodo);
+      const anticipos = roundMoney(egresosAnticipos.reduce((s, e) => s + Number(e.monto), 0));
+      const comprasPagadas = roundMoney(abonosCompra.reduce((s, a) => s + Number(a.monto), 0));
+      // Conservar la clave agrupada de la API anterior. La UI usa solo el desglose.
+      const egresosPorTipo = {
+        'Nómina y Anticipos': roundMoney(anticipos + pagosPeriodo),
+        'Compras (OC)': comprasPagadas, ...otrosPorTipo,
+      };
+      const desglose = {
+        'Pagos de nómina': pagosPeriodo, 'Anticipos separados': anticipos,
+        'Compras (OC)': comprasPagadas, ...otrosPorTipo,
+      };
+      const caja = cashByRole(payrollPayments, period);
 
       // --- 7. COMPARATIVOS MENSUALES (HISTÓRICO) ---
       const ingresosPorMes: Record<string, number> = {};
@@ -281,7 +288,7 @@ export async function getBalancesReportData(db: Prisma.TransactionClient, period
         const month = MES_UTC[new Date(e.fecha).getUTCMonth()];
         egresosPorMes[month] = (egresosPorMes[month] || 0) + Number(e.monto);
       }
-      for (const g of allGastosGeneral) {
+      for (const g of gastosDirectos) {
         const month = MES_UTC[new Date(g.fecha).getUTCMonth()];
         egresosPorMes[month] = (egresosPorMes[month] || 0) + Number(g.monto);
       }
@@ -292,26 +299,50 @@ export async function getBalancesReportData(db: Prisma.TransactionClient, period
 
       // --- 8. CUENTAS POR PAGAR (COMPRAS) POR MES ---
       const ctasPorPagarPorMes: Record<string, { total: number; pagado: number; pendiente: number }> = {};
+      let abonosAnuladas = 0, saldosConservados = 0, excesoCompras = 0;
       for (const oc of ocs) {
-        const month = MES_UTC[new Date(oc.fecha).getUTCMonth()];
+        const month = MES_UTC[paymentMonth(oc.fecha)];
         if (!ctasPorPagarPorMes[month]) {
           ctasPorPagarPorMes[month] = { total: 0, pagado: 0, pendiente: 0 };
         }
 
-        const pagadoVal = oc.abonos.filter(ab => getEcuadorDateString(ab.fecha) <= period.hasta).reduce((sum, ab) => sum + Number(ab.monto), 0);
+        const pagadoVal = roundMoney(oc.abonos.filter(ab => getEcuadorDateString(ab.fecha) <= period.hasta)
+          .reduce((sum, ab) => sum + Number(ab.monto), 0));
         const canceled = ['anulada','cancelada','rechazada'].includes(oc.estado);
-        const pending = canceled ? (oc.cuentaPorPagar?.saldo || 0) : Math.max(0, Number(oc.total)-pagadoVal);
-        ctasPorPagarPorMes[month].total += canceled ? pagadoVal + pending : Number(oc.total);
-        ctasPorPagarPorMes[month].pagado += pagadoVal;
-        ctasPorPagarPorMes[month].pendiente += pending;
+        const total = roundMoney(Number(oc.total));
+        const pending = canceled ? roundMoney(oc.cuentaPorPagar?.saldo || 0) : Math.max(0, roundMoney(total - pagadoVal));
+        if (canceled) {
+          abonosAnuladas = roundMoney(abonosAnuladas + pagadoVal);
+          saldosConservados = roundMoney(saldosConservados + pending);
+          if (!pending) continue;
+        } else {
+          excesoCompras = roundMoney(excesoCompras + Math.max(0, pagadoVal - total));
+        }
+        const item = ctasPorPagarPorMes[month];
+        item.total = roundMoney(item.total + (canceled ? pending : total));
+        item.pagado = roundMoney(item.pagado + (canceled ? 0 : pagadoVal));
+        item.pendiente = roundMoney(item.pendiente + pending);
       }
 
       const monthsList = ['ENE', 'FEB', 'MAR', 'ABR', 'MAY', 'JUN', 'JUL', 'AGO', 'SEP', 'OCT', 'NOV', 'DIC'];
       const defaultMonthlyObject = (val = 0) => monthsList.reduce<Record<string, number>>((acc, m) => ({ ...acc, [m]: val }), {});
 
 
+      // No exponer ruido binario de coma flotante en totales ni en las series.
+      const series: Record<string, number>[] = [ventasPorMes, ventasPorSemana, gastosPorMes, gastosPorSemana, ingresosPorMes,
+        egresosPorMes, ingresosPorMetodo, ctasPorCobrarPorMes, ...Object.values(sourceData)];
+      for (const serie of series) {
+        for (const key of Object.keys(serie)) serie[key] = roundMoney(serie[key]);
+      }
+
       return {
           periodo: { desde: period.desde, hasta: period.hasta },
+          revision: balanceChecks(ocs, allGastosGeneral, allIngresos),
+          comprasDetalle: {
+            abonosAnuladas, saldosConservados, excesoCompras, comprasPagadas,
+            deOtrasOrdenes: roundMoney(abonosCompra.reduce((s, a) =>
+              s + (paymentInPeriod(a.ordenCompra.fecha, period) ? 0 : Number(a.monto)), 0)),
+          },
           ingresosDetalle: {
             cobrosVentas: roundMoney(abonosProforma.reduce((s,a)=>s+Number(a.monto),0)),
             otrosIngresos: roundMoney(allIngresos.reduce((s,a)=>s+Number(a.monto),0)),
@@ -341,7 +372,7 @@ export async function getBalancesReportData(db: Prisma.TransactionClient, period
             porMes: { ...defaultMonthlyObject(0), ...gastosPorMes }
           },
           egresos: {
-            porTipo: egresosPorTipo,
+            porTipo: egresosPorTipo, desglose,
             porMes: { ...defaultMonthlyObject(0), ...egresosPorMes }
           },
           comparativos: {
@@ -356,7 +387,10 @@ export async function getBalancesReportData(db: Prisma.TransactionClient, period
           },
           nomina: {
             porRol: nominaPorRol,
-            iessTotal: totalIess, abonadoRol, abonadoFueraPeriodo, pendiente, excedente, pagosPeriodo, anticipos
+            iessTotal: totalIess, abonadoRol, abonadoFueraPeriodo: roundMoney(abonadoAntes + abonadoDespues),
+            pendiente, excedente, pagosPeriodo, anticipos, pendienteMarcadoPagado, rolesPorRevisar,
+            abonadoAntes, abonadoEnPeriodo, abonadoDespues, sinFecha, pendienteCorte, excedenteCorte,
+            ...caja, conflictosCategoria: conflictos.length, avisos
           },
           cuentasPorPagar: monthsList.reduce((acc: any, m) => {
             acc[m] = ctasPorPagarPorMes[m] || { total: 0, pagado: 0, pendiente: 0 };

@@ -72,6 +72,16 @@ test('roles, saldos, pagos y Excel por mes en copia local', async t => {
       const n = balance.nomina;
       assert.deepEqual(totals.map(money), [balance.gastosDevengados.porTipo['Nómina'], n.abonadoRol, n.pendiente, n.excedente]);
       assert.equal(money(n.abonadoRol + n.pendiente - n.excedente), money(totals[0]));
+      assert.equal(money(n.abonadoAntes + n.abonadoEnPeriodo + n.pendienteCorte - n.excedenteCorte), money(totals[0]));
+      assert.equal(money(n.abonadoEnPeriodo + n.abonadoFueraPeriodo + n.sinFecha), n.abonadoRol);
+      assert.equal(money(n.porMesRol.reduce((s,g) => s + g.monto, 0)), n.pagosPeriodo);
+      const total = (o: Record<string,number>) => money(Object.values(o).reduce((s,v) => s + v, 0));
+      assert.equal(total(balance.egresos.desglose), total(balance.egresos.porMes));
+      assert.equal(total(balance.egresos.porTipo), total(balance.egresos.porMes));
+      assert.equal(total(balance.gastosDevengados.porTipo), total(balance.gastosDevengados.porMes));
+      assert.equal(total(balance.gastosDevengados.porSemana), total(balance.gastosDevengados.porMes));
+      assert.equal(total(balance.ingresosMetodo), total(balance.ingresosDetalle));
+      assert.equal(total(balance.ventas.porMes), balance.carteraPeriodo.ventas);
     });
   }
   await t.test('las consultas conservan los roles originales, incluidos los abonos', async () => {
