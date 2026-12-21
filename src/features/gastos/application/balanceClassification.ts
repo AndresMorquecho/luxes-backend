@@ -86,6 +86,12 @@ export async function clasificadorPeriodo(
   db: Prisma.TransactionClient, period: BalancePeriod, generales: (GastoManual & { createdAt: Date })[],
 ) {
   const filas = await db.balanceClasificacion.findMany({ where: { fecha: period.calendar } });
+  return clasificarMovimientos(db, filas, generales);
+}
+
+export async function clasificarMovimientos(
+  db: Prisma.TransactionClient, filas: BalanceClasificacion[], generales: (GastoManual & { createdAt: Date })[],
+) {
   const gastos = filas.filter(f => f.origen === 'gasto');
   const claves = gastos.flatMap(f => f.abonoId ? [f.abonoId] : []);
   const candidatos = candidatosDeCheque(generales, new Set(gastos.map(g => g.movimientoId)));

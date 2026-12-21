@@ -1,3 +1,4 @@
+import { gastosConciliadosEnCompras } from '../../../application/cashCheques.js';
 import { dashboardCash, previousPeriod } from '../../../application/dashboardCash.js';
 import { balancePeriod, paymentInPeriod, roundMoney } from '../../../application/balanceRules.js';
 import { balancesForDisplay, getBalancesReportData } from '../../../application/balancesReport.js';
@@ -404,6 +405,18 @@ export class GastosController {
 
       const desdeStr = String(desde).split('T')[0];
       const hastaStr = String(hasta).split('T')[0];
+      const data = await prisma.$transaction(async tx => {
+        await tx.$executeRaw`SET TRANSACTION READ ONLY`;
+        return this.calcularCierre(tx, desdeStr, hastaStr);
+      }, { isolationLevel: 'RepeatableRead', timeout: 30000 });
+      return res.status(200).json({ success: true, data });
+    } catch (error) {
+      console.error('[cierre/preview]', error);
+      return res.status(500).json({ success: false, error: { code: 'INTERNAL_ERROR', message: 'Error al generar previsualización de cierre' } });
+    }
+  }
+
+  private async calcularCierre(db: Prisma.TransactionClient, desdeStr: string, hastaStr: string) {
       const { gte, lte } = buildEcuadorQueryRange(desdeStr, hastaStr);
 
       const isInRange = (itemDate?: Date | string | null) => {
@@ -412,7 +425,7 @@ export class GastosController {
       };
 
       // 1. Obtener ingresos (abonos reales de proformas)
-      const rawAbonosProforma = await prisma.abonoProforma.findMany({
+      const rawAbonosProforma = await db.abonoProforma.findMany({
         where: { fecha: { gte, lte } },
         include: { 
           metodoPago: true,
@@ -426,7 +439,7 @@ export class GastosController {
       });
 
       // 1.5 Obtener ingresos manuales de caja
-      const rawIngresosManuales = await prisma.ingreso.findMany({
+      const rawIngresosManuales = await db.ingreso.findMany({
         where: { fecha: { gte, lte } },
         include: {
           metodoPago: true,
@@ -435,7 +448,7 @@ export class GastosController {
       });
 
       // 1.6 Obtener transferencias entre cuentas
-      const rawTransferencias = await prisma.transferencia.findMany({
+      const rawTransferencias = await db.transferencia.findMany({
         where: { fecha: { gte, lte } },
         include: {
           origenMetodo: true,
@@ -443,9 +456,13 @@ export class GastosController {
         }
       });
 
-      // 2. Obtener egresos (gastos + abonos de compra)
-      const rawGastos = await prisma.gasto.findMany({
-        where: { fecha: { gte, lte } },
+      // El mismo conjunto se excluye del período y del arrastre. Un abono
+      // posterior también puede conciliar un asiento de una fecha anterior.
+      const periodo = balancePeriod(desdeStr, hastaStr);
+      const omitidos = await gastosConciliadosEnCompras(db, { lt: periodo.calendar.lt });
+      const filtroCheque = { id: { notIn: omitidos } };
+      const rawGastos = await db.gasto.findMany({
+        where: { ...filtroCheque, fecha: periodo.calendar },
         include: { 
           metodoPago: true,
           registradoPor: { select: { id: true, nombre: true } },
@@ -453,7 +470,7 @@ export class GastosController {
         },
       });
 
-      const rawAbonosCompra = await prisma.abonoCompra.findMany({
+      const rawAbonosCompra = await db.abonoCompra.findMany({
         where: { fecha: { gte, lte } },
         include: { 
           metodoPago: true,
@@ -466,7 +483,7 @@ export class GastosController {
         },
       });
 
-      const rawAnticipos = await prisma.egreso.findMany({
+      const rawAnticipos = await db.egreso.findMany({
         where: {
           tipo: 'ANTICIPO',
           fecha: { gte, lte }
@@ -573,11 +590,12 @@ export class GastosController {
       };
 
       const [allAbonosProformaPrev, allIngresosManualesPrev, allTransPrev, allGastosPrev, allAbonosCompraPrev] = await Promise.all([
-        prisma.abonoProforma.findMany({ where: { fecha: { lt: lte } } }),
-        prisma.ingreso.findMany({ where: { fecha: { lt: lte } } }),
-        prisma.transferencia.findMany({ where: { fecha: { lt: lte } } }),
-        prisma.gasto.findMany({ where: { fecha: { lt: lte } } }),
-        prisma.abonoCompra.findMany({ where: { fecha: { lt: lte } } }),
+        db.abonoProforma.findMany({ where: { fecha: { lt: periodo.timestamps.gte } } }),
+        db.ingreso.findMany({ where: { fecha: { lt: periodo.timestamps.gte } } }),
+        db.transferencia.findMany({ where: { fecha: { lt: periodo.timestamps.gte } } }),
+        db.gasto.findMany({ where: { ...filtroCheque, fecha: { lt: periodo.calendar.gte } },
+          select: { fecha: true, metodoPagoId: true, monto: true } }),
+        db.abonoCompra.findMany({ where: { fecha: { lt: periodo.timestamps.gte } } }),
       ]);
 
       const ingProformaPrevMap: Record<string, number> = {};
@@ -620,7 +638,7 @@ export class GastosController {
       });
 
       const saldosInicialesMap: Record<string, number> = {};
-      const metodosPagoAll = await prisma.metodoPago.findMany();
+      const metodosPagoAll = await db.metodoPago.findMany();
 
       metodosPagoAll.forEach(m => {
         const ingPrev = (ingProformaPrevMap[m.id] || 0) + (ingManualPrevMap[m.id] || 0) + (transRecibidasPrevMap[m.id] || 0);
@@ -668,7 +686,7 @@ export class GastosController {
         const proformaIds = [...new Set(abonosProforma.map(ab => ab.proformaId))];
         
         // Cargar todos los abonos para estas proformas para determinar el primero cronológico
-        const allAbonosForProformas = await prisma.abonoProforma.findMany({
+        const allAbonosForProformas = await db.abonoProforma.findMany({
           where: { proformaId: { in: proformaIds } },
           orderBy: { fecha: 'asc' },
         });
@@ -833,53 +851,46 @@ export class GastosController {
 
       const dayStartDate = parseDateOnly(desdeStr);
       const dayEndDate = parseDateOnly(hastaStr);
-      const cierreExistente = await prisma.cierreCaja.findFirst({
+      const cierreExistente = await db.cierreCaja.findFirst({
         where: {
           fechaInicio: { lte: dayEndDate! },
           fechaFin: { gte: dayStartDate! }
         }
       });
 
-      return res.status(200).json({
-        success: true,
-        data: {
-          fechaInicio: desde,
-          fechaFin: hasta,
-          esCerrado: Boolean(cierreExistente),
-          cierreExistenteId: cierreExistente?.id || null,
-          observacionesCierre: cierreExistente?.observaciones || null,
-          totalIngresos,
-          totalEgresos,
-          balance: totalIngresos - totalEgresos,
-          metodosDetalle: metodosDetalleList,
-          ingresosConteo: itemsIngresosList.length,
-          egresosConteo: itemsEgresosList.length,
+      return {
+        fechaInicio: desdeStr,
+        fechaFin: hastaStr,
+        esCerrado: Boolean(cierreExistente),
+        cierreExistenteId: cierreExistente?.id || null,
+        observacionesCierre: cierreExistente?.observaciones || null,
+        totalIngresos,
+        totalEgresos,
+        balance: totalIngresos - totalEgresos,
+        metodosDetalle: metodosDetalleList,
+        ingresosConteo: itemsIngresosList.length,
+        egresosConteo: itemsEgresosList.length,
 
-          // Secciones de Ingresos
-          seccionIngresos: {
-            abonosIniciales: abonosInicialesSum,
-            abonosPosteriores: abonosPosterioresSum,
-            otrosIngresos: ingresosManualesSum,
-            items: itemsIngresosList,
-          },
-
-          // Secciones de Egresos
-          seccionEgresos: {
-            gastosGenerales: egresosGeneralesSum,
-            gastosAuto: egresosAutoSum,
-            gastosCompras: egresosComprasSum,
-            gastosPagos: egresosPagosSum,
-            items: itemsEgresosList,
-          },
-
-          // Detalle por Usuario
-          usuariosDetalle,
+        // Secciones de Ingresos
+        seccionIngresos: {
+          abonosIniciales: abonosInicialesSum,
+          abonosPosteriores: abonosPosterioresSum,
+          otrosIngresos: ingresosManualesSum,
+          items: itemsIngresosList,
         },
-      });
-    } catch (error) {
-      console.error('[cierre/preview]', error);
-      return res.status(500).json({ success: false, error: { code: 'INTERNAL_ERROR', message: 'Error al generar previsualización de cierre' } });
-    }
+
+        // Secciones de Egresos
+        seccionEgresos: {
+          gastosGenerales: egresosGeneralesSum,
+          gastosAuto: egresosAutoSum,
+          gastosCompras: egresosComprasSum,
+          gastosPagos: egresosPagosSum,
+          items: itemsEgresosList,
+        },
+
+        // Detalle por Usuario
+        usuariosDetalle,
+      };
   }
 
   async saveCierre(req: Request, res: Response): Promise<Response> {
@@ -892,42 +903,64 @@ export class GastosController {
       // Verificar que no exista un cierre que se solape con este rango
       const fi = parseDateOnly(b.fechaInicio);
       const ff = parseDateOnly(b.fechaFin);
-      if (!fi || !ff) {
+      if (!fi || !ff || !Number.isFinite(fi.getTime()) || !Number.isFinite(ff.getTime()) || fi > ff) {
         return res.status(400).json({ success: false, error: { code: 'VALIDATION_ERROR', message: 'Fechas de inicio y fin son inválidas' } });
       }
 
-      const solapado = await prisma.cierreCaja.findFirst({
-        where: {
-          fechaInicio: { lte: ff },
-          fechaFin: { gte: fi },
-        },
-      });
-      if (solapado) {
-        const si = solapado.fechaInicio.toISOString().split('T')[0];
-        const sf = solapado.fechaFin.toISOString().split('T')[0];
-        return res.status(400).json({ success: false, error: { code: 'CIERRE_DUPLICADO', message: `Ya existe un cierre de caja que cubre el rango ${si} al ${sf}. Elimínelo primero si desea volver a cerrar.` } });
-      }
-
+      const desde = fi.toISOString().slice(0, 10);
+      const hasta = ff.toISOString().slice(0, 10);
       const usuarioId = (req as any).user?.id || null;
+      const resultado = await prisma.$transaction(async tx => {
+        const solapado = await tx.cierreCaja.findFirst({
+          where: { fechaInicio: { lte: ff }, fechaFin: { gte: fi } },
+        });
+        if (solapado) {
+          const si = solapado.fechaInicio.toISOString().split('T')[0];
+          const sf = solapado.fechaFin.toISOString().split('T')[0];
+          return { status: 400, error: { code: 'CIERRE_DUPLICADO', message: `Ya existe un cierre de caja que cubre el rango ${si} al ${sf}.` } };
+        }
 
-      const cierre = await prisma.cierreCaja.create({
-        data: {
-          fechaInicio: fi,
-          fechaFin: ff,
-          totalIngresos: Number(b.totalIngresos),
-          totalEgresos: Number(b.totalEgresos),
-          balance: Number(b.totalIngresos) - Number(b.totalEgresos),
-          metodosDetalle: JSON.stringify(b.metodosDetalle || []),
-          observaciones: b.observaciones ?? '',
-          usuarioId,
-        },
-        include: {
-          usuario: { select: { nombre: true } },
-        },
-      });
-
-      return res.status(201).json({ success: true, data: cierre });
+        // Verificar también el arrastre: un cheque anterior puede haberse
+        // conciliado entre la vista previa y la confirmación del cierre.
+        const actual = await this.calcularCierre(tx, desde, hasta);
+        const detalle = b.metodosDetalle;
+        const enviados = Array.isArray(detalle) ? detalle : detalle?.metodos;
+        const igual = (a: unknown, valor: number) => roundMoney(Number(a)) === roundMoney(valor);
+        const metodos = actual.metodosDetalle.map(m => {
+          const anterior = Array.isArray(enviados)
+            ? enviados.find((fila: { metodoPagoId?: string }) => fila?.metodoPagoId === m.metodoPagoId)
+            : undefined;
+          if (!anterior || !igual(anterior.saldoInicial, m.saldoInicial) || !igual(anterior.ingresos, m.ingresos)
+              || !igual(anterior.egresos, m.egresos) || !igual(anterior.saldoFinal, m.saldoFinal)) return null;
+          return { ...m, montoFisico: anterior.montoFisico, diferencia: anterior.diferencia };
+        });
+        if (!igual(b.totalIngresos, actual.totalIngresos) || !igual(b.totalEgresos, actual.totalEgresos)
+            || enviados?.length !== metodos.length || metodos.includes(null)) {
+          return { status: 409, error: { code: 'CIERRE_DESACTUALIZADO',
+            message: 'Los movimientos cambiaron. Actualiza la vista previa antes de confirmar el cierre.' } };
+        }
+        const datos = Array.isArray(detalle) ? metodos : {
+          metodos, efectivoFisicoContado: detalle.efectivoFisicoContado, diferenciaEfectivo: detalle.diferenciaEfectivo,
+          seccionIngresos: actual.seccionIngresos, seccionEgresos: actual.seccionEgresos,
+          usuariosDetalle: actual.usuariosDetalle,
+        };
+        const cierre = await tx.cierreCaja.create({
+          data: {
+            fechaInicio: fi, fechaFin: ff,
+            totalIngresos: actual.totalIngresos, totalEgresos: actual.totalEgresos, balance: actual.balance,
+            metodosDetalle: JSON.stringify(datos), observaciones: b.observaciones ?? '', usuarioId,
+          },
+          include: { usuario: { select: { nombre: true } } },
+        });
+        return { status: 201, cierre };
+      }, { isolationLevel: 'Serializable', timeout: 30000 });
+      if (resultado.error) return res.status(resultado.status).json({ success: false, error: resultado.error });
+      return res.status(201).json({ success: true, data: resultado.cierre });
     } catch (error) {
+      if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2034') {
+        return res.status(409).json({ success: false, error: { code: 'CIERRE_DESACTUALIZADO',
+          message: 'Los movimientos cambiaron. Actualiza la vista previa antes de confirmar el cierre.' } });
+      }
       console.error('[cierre/save]', error);
       return res.status(500).json({ success: false, error: { code: 'INTERNAL_ERROR', message: 'Error al registrar cierre de caja' } });
     }
@@ -972,6 +1005,21 @@ export class GastosController {
         hastaStr = new Date().toISOString().slice(0, 10);
       }
 
+      const data = await prisma.$transaction(async tx => {
+        await tx.$executeRaw`SET TRANSACTION READ ONLY`;
+        return this.movimientosCaja(tx, desdeStr, hastaStr, tipo, metodoPagoId);
+      }, { isolationLevel: 'RepeatableRead', timeout: 30000 });
+      return res.status(200).json({ success: true, data });
+    } catch (error) {
+      console.error('[movimientos/list]', error);
+      return res.status(500).json({ success: false, error: { code: 'INTERNAL_ERROR', message: 'Error al obtener movimientos financieros' } });
+    }
+  }
+
+  private async movimientosCaja(
+    db: Prisma.TransactionClient, desdeStr: string, hastaStr: string, tipo: Request['query']['tipo'],
+    metodoPagoId: Request['query']['metodoPagoId'],
+  ) {
       const { gte, lte } = buildEcuadorQueryRange(desdeStr, hastaStr);
 
       const isInRange = (itemDate?: Date | string | null) => {
@@ -1024,7 +1072,7 @@ export class GastosController {
         };
         if (metodoPagoId) whereIngreso.metodoPagoId = String(metodoPagoId);
 
-        const abonosProforma = await prisma.abonoProforma.findMany({
+        const abonosProforma = await db.abonoProforma.findMany({
           where: whereIngreso,
           include: {
             metodoPago: true,
@@ -1066,7 +1114,7 @@ export class GastosController {
         };
         if (metodoPagoId) whereIngresoManual.metodoPagoId = String(metodoPagoId);
 
-        const ingresosManuales = await prisma.ingreso.findMany({
+        const ingresosManuales = await db.ingreso.findMany({
           where: whereIngresoManual,
           include: {
             metodoPago: true,
@@ -1116,7 +1164,7 @@ export class GastosController {
         ];
       }
 
-      const transferencias = await prisma.transferencia.findMany({
+      const transferencias = await db.transferencia.findMany({
         where: whereTransferencia,
         include: {
           origenMetodo: true,
@@ -1212,12 +1260,14 @@ export class GastosController {
 
       // 2. EGRESOS — Gastos
       if (!tipo || tipo === 'todos' || tipo === 'egreso') {
-        const whereGasto: any = {
-          fecha: { gte, lte },
+        const periodo = balancePeriod(desdeStr, hastaStr);
+        const omitidos = await gastosConciliadosEnCompras(db, periodo.calendar);
+        const whereGasto: Prisma.GastoWhereInput = {
+          fecha: periodo.calendar, id: { notIn: omitidos },
         };
         if (metodoPagoId) whereGasto.metodoPagoId = String(metodoPagoId);
 
-        const gastos = await prisma.gasto.findMany({
+        const gastos = await db.gasto.findMany({
           where: whereGasto,
           include: {
             metodoPago: true,
@@ -1263,7 +1313,7 @@ export class GastosController {
         };
         if (metodoPagoId) whereAbono.metodoPagoId = String(metodoPagoId);
 
-        const abonosCompra = await prisma.abonoCompra.findMany({
+        const abonosCompra = await db.abonoCompra.findMany({
           where: whereAbono,
           include: {
             metodoPago: true,
@@ -1312,7 +1362,8 @@ export class GastosController {
         }
 
         // 3.5 EGRESOS — Anticipos y Nomina
-        const anticipos = await prisma.egreso.findMany({
+        // Los anticipos sin método aparecen solo en la vista general.
+        const anticipos = metodoPagoId ? [] : await db.egreso.findMany({
           where: {
             tipo: 'ANTICIPO',
             fecha: { gte, lte }
@@ -1344,7 +1395,7 @@ export class GastosController {
 
         // 4. EGRESOS — Saldos pendientes de órdenes de compra (compromiso, no caja)
         if (!metodoPagoId) {
-          const cxpPendientes = await prisma.cuentaPorPagar.findMany({
+          const cxpPendientes = await db.cuentaPorPagar.findMany({
             where: {
               saldo: { gt: 0.01 },
               ordenCompra: {
@@ -1398,24 +1449,17 @@ export class GastosController {
       const totalCompromisos = compromisos.reduce((s, m) => s + m.monto, 0);
       const totalEgresos = totalEgresosCaja + totalCompromisos;
 
-      return res.status(200).json({
-        success: true,
-        data: {
-          movimientos,
-          kpi: {
-            totalIngresos,
-            totalEgresos,
-            totalEgresosCaja,
-            totalCompromisos,
-            balance: totalIngresos - totalEgresos,
-            conteo: movimientos.length,
-          },
+      return {
+        movimientos,
+        kpi: {
+          totalIngresos,
+          totalEgresos,
+          totalEgresosCaja,
+          totalCompromisos,
+          balance: totalIngresos - totalEgresos,
+          conteo: movimientos.length,
         },
-      });
-    } catch (error) {
-      console.error('[movimientos/list]', error);
-      return res.status(500).json({ success: false, error: { code: 'INTERNAL_ERROR', message: 'Error al obtener movimientos financieros' } });
-    }
+      };
   }
 
   // --- REPORTES FINANCIEROS Y OPERATIVOS DEL DASHBOARD REDISEÑADO ---

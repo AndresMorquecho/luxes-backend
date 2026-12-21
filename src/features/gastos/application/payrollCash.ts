@@ -4,6 +4,7 @@ import { payments } from '../../nomina/application/payrollCalculation.js';
 import { paymentInPeriod, roundMoney, type BalancePeriod } from './balanceRules.js';
 
 const payrollCategories = new Set(['nomina', 'nómina', 'nominas', 'nóminas', 'recursos_humanos']);
+export const esCategoriaNomina = (categoria: string) => payrollCategories.has(categoria.trim().toLowerCase());
 type Payment = { fecha: Date | string; monto: number; cierre: string; sinAdjunto: boolean; revisar: boolean };
 
 /** La fecha del asiento determina la salida. La quincena vinculada por ID
@@ -48,7 +49,7 @@ export async function payrollCash(db: Prisma.TransactionClient, period: BalanceP
   };
   for (const g of gastos) {
     if (!paymentInPeriod(g.fecha, period)) continue;
-    const personal = payrollCategories.has(g.categoria.trim().toLowerCase());
+    const personal = esCategoriaNomina(g.categoria);
     const ab = linked.get(g.id);
     if (!ab || !personal) {
       (personal ? manual : general).push(g);
