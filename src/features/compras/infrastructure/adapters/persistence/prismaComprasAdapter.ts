@@ -1,6 +1,7 @@
 import { saldosPorMetodo } from '../../../../gastos/application/bankBalances.js';
+import { getEcuadorDateString } from '../../../../../shared/utils/dateOnly.js';
 import { fechaDeCobro } from '../../../../../shared/utils/cheque.js';
-import { addPurchasePayment, processPurchaseCheque, syncPurchaseBalance, validarAbonoCheque, validarChequeUnico } from '../../../../../shared/services/compraPayments.js';
+import { abonosConProteccion, addPurchasePayment, processPurchaseCheque, syncPurchaseBalance, validarAbonoCheque, validarChequeUnico } from '../../../../../shared/services/compraPayments.js';
 import { lockOrder } from './compraLifecycle.js';
 import { receiveOrder, createRoll, cancellationPreview, cancelOrder, type RecepcionInput, type AnulacionInput } from './compraLifecycle.js';
 import { PrismaClient } from '@prisma/client';
@@ -805,15 +806,8 @@ export class PrismaComprasAdapter implements ComprasRepositoryPort {
   // ── Abonos ─────────────────────────────────────────────────────────────────
 
   async findAbonosByOrden(ordenId: string): Promise<AbonoCompraData[]> {
-    const rows = await this.prisma.abonoCompra.findMany({
-      where: { ordenCompraId: ordenId },
-      include: {
-        metodoPago: true,
-        registradoPor: { select: { id: true, nombre: true } },
-      },
-      orderBy: { fecha: 'desc' },
-    });
-    return rows as unknown as AbonoCompraData[];
+    return this.prisma.$transaction(tx => abonosConProteccion(tx, ordenId),
+      { isolationLevel: 'RepeatableRead' });
   }
 
   async createAbono(data: {
@@ -829,14 +823,43 @@ export class PrismaComprasAdapter implements ComprasRepositoryPort {
     }) as Promise<AbonoCompraData>;
   }
 
-  async deleteAbono(abonoId: string, ordenCompraId: string, monto: number): Promise<void> {
-    await this.prisma.$transaction(async tx => {
+  async deleteAbono(abonoId: string, ordenCompraId: string, usuarioId: string): Promise<void> {
+    const bloqueado = await this.prisma.$transaction(async tx => {
       await lockOrder(tx, ordenCompraId);
       const order = await tx.ordenCompra.findUniqueOrThrow({ where: { id: ordenCompraId } });
       if (order.estado === 'anulada') throw new Error('Los pagos de una orden anulada conservan su historial.');
+      const pagos = await abonosConProteccion(tx, ordenCompraId);
+      const pago = pagos.find(p => p.id === abonoId);
+      if (!pago) throw new Error('El abono no pertenece a esta orden.');
+      const { protegidoPorCheque, registradoPor, metodoPago, ...datos } = pago;
+      const auditoria = {
+        userId: usuarioId, modulo: 'Compras',
+        detalle: JSON.stringify({ orden: order.numero, abono: datos }),
+      };
+      if (protegidoPorCheque) {
+        await tx.auditLog.create({ data: { ...auditoria,
+          accion: 'Eliminación bloqueada de abono de cheque', severidad: 'warning' } });
+        return true;
+      }
+      if (pagos[0].id !== abonoId) throw new Error('Solo se puede eliminar el último abono registrado.');
+      const dia = new Date(getEcuadorDateString(pago.fecha) + 'T00:00:00Z');
+      const cerrado = await tx.cierreCaja.findFirst({
+        where: { fechaInicio: { lte: dia }, fechaFin: { gte: dia } },
+        select: { fechaInicio: true, fechaFin: true },
+      });
+      if (cerrado) {
+        const fi = cerrado.fechaInicio.toISOString().slice(0, 10);
+        const ff = cerrado.fechaFin.toISOString().slice(0, 10);
+        throw Object.assign(new Error(`No se pueden eliminar abonos de un período cerrado (${fi} al ${ff}).`),
+          { code: 'PERIODO_CERRADO' });
+      }
       await tx.abonoCompra.delete({ where: { id: abonoId, ordenCompraId } });
       await syncPurchaseBalance(tx, ordenCompraId);
+      await tx.auditLog.create({ data: { ...auditoria, accion: 'Eliminar abono directo', severidad: 'warning' } });
+      return false;
     });
+    // El rechazo se comunica después de guardar únicamente la auditoría.
+    if (bloqueado) throw new Error('El abono está protegido por cheque y no se puede eliminar.');
   }
 
   // ── Cheques Posfechados ───────────────────────────────────────────────────

@@ -137,6 +137,60 @@ test('concilia en caja, movimientos y saldos, incluso en otro mes y con cuentas 
   assert.deepEqual(await db.cierreCaja.findUnique({ where: { id: guardado.id } }), fila);
 });
 
+test('un pago documentado en Gastos se concilia una vez y queda protegido en ambos módulos', async t => {
+  const ref = randomUUID();
+  const fecha = new Date('2097-04-10');
+  const usuario = await db.user.upsert({ where: { username: 'caja-qa' }, update: {},
+    create: { nombre: 'Caja QA', username: 'caja-qa', email: 'caja-qa@example.test', passwordHash: 'test', rol: 'Administrador' } });
+  const banco = await db.metodoPago.create({ data: { nombre: ref, tipo: 'BANCO' } });
+  const proveedor = await db.proveedor.create({ data: { nombre: ref + ' - G S.A' } });
+  const oc = await db.ordenCompra.create({ data: {
+    numero: ref, proveedorId: proveedor.id, usuarioId: usuario.id, fecha: new Date('2097-03-20'),
+    estado: 'recibida', total: 103.50, subtotal: 103.50, estadoPago: 'pagado',
+    cuentaPorPagar: { create: { montoTotal: 103.50, montoPagado: 103.50, saldo: 0, estado: 'pagado' } },
+  } });
+  const datos = { monto: 103.50, metodoPagoId: banco.id, fecha, registradoPorUserId: usuario.id };
+  const pago = { ...datos, ordenCompraId: oc.id };
+  t.after(async () => {
+    await db.balanceClasificacion.deleteMany({ where: { movimientoId: ref } });
+    await db.gasto.deleteMany({ where: { id: ref } });
+    await db.ordenCompra.delete({ where: { id: oc.id } });
+    await db.proveedor.delete({ where: { id: proveedor.id } });
+    await db.metodoPago.delete({ where: { id: banco.id } });
+  });
+  const manual = await db.gasto.create({ data: { ...datos, id: ref, concepto: 'PAGO CHEQUE 249', proveedor: ref, categoria: 'varios' } });
+  const consulta = { desde: '2097-04-10', hasta: '2097-04-10' };
+  await verificar(consulta, banco.id, 103.50, 0, -103.50);
+  await db.chequeCompra.create({ data: { numeroCheque: '249', monto: datos.monto, metodoPagoId: banco.id,
+    ordenCompraId: oc.id, fechaCobro: fecha, estado: 'PROCESADO', procesado: true } });
+  const abono = await db.abonoCompra.create({ data: { ...pago, referencia: 'Cobro Cheque N° 249 — Pago conciliado con ' + ref } });
+  await db.balanceClasificacion.create({ data: { origen: 'gasto', movimientoId: ref, version: manual.updatedAt,
+    fecha, monto: manual.monto, original: manual.categoria, categoria: 'Cheque contabilizado en compras',
+    motivo: 'Pago registrado en Gastos', abonoId: abono.id } });
+  const req = { params: { id: ref }, body: { concepto: 'Cambio', monto: 1, fecha: consulta.desde },
+    query: { metodoPagoId: banco.id, startDate: consulta.desde, endDate: consulta.hasta } } as unknown as Request;
+  let status = 0;
+  const res = { status(n: number) { status = n; return this; }, json(x: any) { return x; } } as unknown as Response;
+  const lista = await ctrl.list(req, res) as any;
+  assert.equal(status, 200);
+  assert.equal(lista.totales.total, 103.50);
+  assert.equal(lista.totales.otrosGastos, 0);
+  assert.deepEqual(lista.data.map((x: any) => x.id), [abono.id]);
+  for (const accion of ['update', 'remove'] as const) {
+    const intento = await ctrl[accion](req, res) as any;
+    assert.equal(status, 409);
+    assert.equal(intento.error.code, 'GASTO_CONCILIADO');
+  }
+  assert.deepEqual(await db.gasto.findUnique({ where: { id: ref } }), manual);
+  assert.deepEqual(await db.abonoCompra.findUnique({ where: { id: abono.id } }), abono);
+  await verificar(consulta, banco.id, 103.50, 0, -103.50);
+  await db.proveedor.update({ where: { id: proveedor.id }, data: { nombre: 'Nuevo nombre ' + ref } });
+  await verificar(consulta, banco.id, 103.50, 0, -103.50);
+  const inicio = await dashboardCash(db, balancePeriod(consulta.desde, consulta.hasta));
+  assert.deepEqual(inicio.gastosIncluidosEnCompras, [ref]);
+  assert.equal(inicio.totalEgresos, 103.50);
+});
+
 test('Pacífico separa los saldos y permite transferencias sin duplicar el cheque entre métodos', async t => {
   const { pacifico } = await import('../../shared/utils/cuentaBancaria.js');
   const { ComprasService } = await import('../../features/compras/application/services/ComprasService.js');

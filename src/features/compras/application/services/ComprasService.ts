@@ -250,24 +250,9 @@ export class ComprasService {
     return this.repo.createAbono(data);
   }
 
-  async eliminarAbono(ordenCompraId: string, abonoId: string): Promise<void> {
-    const orden = await this.repo.findOrdenById(ordenCompraId);
-    if (!orden) throw new Error('Orden de compra no encontrada.');
-
-    if (orden.estado === 'anulada') throw new Error('Los pagos de una orden anulada forman parte del historial y no pueden eliminarse.');
-    const abonos = await this.repo.findAbonosByOrden(ordenCompraId);
-    if (!abonos || abonos.length === 0) {
-      throw new Error('No existen abonos registrados para esta orden de compra.');
-    }
-
-    const abonosSorted = abonos.slice().sort((a, b) => new Date(a.fecha).getTime() - new Date(b.fecha).getTime());
-    const lastAbono = abonosSorted[abonosSorted.length - 1];
-
-    if (lastAbono.id !== String(abonoId)) {
-      throw new Error('Solo se puede eliminar el último abono registrado.');
-    }
-
-    await this.repo.deleteAbono(abonoId, ordenCompraId, lastAbono.monto);
+  async eliminarAbono(ordenCompraId: string, abonoId: string, usuarioId: string): Promise<void> {
+    if (!usuarioId) throw new Error('Se requiere un usuario para auditar la eliminación.');
+    await this.repo.deleteAbono(abonoId, ordenCompraId, usuarioId);
   }
 
   // ── Cuentas por Pagar ──────────────────────────────────────────────────────

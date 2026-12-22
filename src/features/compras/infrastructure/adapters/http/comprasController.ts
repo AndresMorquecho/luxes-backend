@@ -344,31 +344,15 @@ export class ComprasController {
       const id = String(req.params.id);
       const abonoId = String(req.params.abonoId);
 
-      // Verificar si cae en periodo cerrado
-      const { prisma } = await import('../../../../../config/prismaClient.js');
-      const abonos = await this.service.getAbonosByOrden(id);
-      const targetAbono = abonos.find(a => a.id === abonoId);
-      if (targetAbono) {
-        const fechaAbono = new Date(targetAbono.fecha);
-        const cierreBloqueante = await prisma.cierreCaja.findFirst({
-          where: {
-            fechaInicio: { lte: fechaAbono },
-            fechaFin: { gte: fechaAbono },
-          },
-        });
-        if (cierreBloqueante) {
-          const fi = cierreBloqueante.fechaInicio.toISOString().split('T')[0];
-          const ff = cierreBloqueante.fechaFin.toISOString().split('T')[0];
-          return res.status(403).json({
-            success: false,
-            error: { code: 'PERIODO_CERRADO', message: `No se pueden eliminar abonos de un período cerrado (${fi} al ${ff}).` },
-          });
-        }
-      }
-
-      await this.service.eliminarAbono(id, abonoId);
+      // La protección, el cierre y el orden de los pagos se verifican bajo el mismo bloqueo.
+      await this.service.eliminarAbono(id, abonoId, user.id);
       return this.ok(res, { deleted: true });
-    } catch (e) { return this.fail(res, e, 400); }
+    } catch (e) {
+      if (e instanceof Error && 'code' in e && e.code === 'PERIODO_CERRADO') {
+        return res.status(403).json({ success: false, error: { code: e.code, message: e.message } });
+      }
+      return this.fail(res, e, 400);
+    }
   }
 
   // ── Cuentas por Pagar ──────────────────────────────────────────────────────

@@ -33,6 +33,10 @@ test('clasificar por versión, sin reinterpretar descripciones ni editar el orig
 test('solo se consolida el asiento vinculado al cheque de la misma cuenta y proveedor', () => {
   const c = crearClasificador([fila],[abono],metodos);
   assert.equal(c.incluidoEnCompras(gasto),true);
+  const directo = crearClasificador([fila],[abono],[{id:'ch',nombre:'Cheques'}]);
+  assert.equal(directo.incluidoEnCompras({...gasto,concepto:'PAGO CHEQUE 123'}),false);
+  assert.equal(directo.incluidoEnCompras({...gasto,metodoPagoId:'ch',concepto:'PAGO CHEQUE 123'}),true);
+  assert.equal(directo.incluidoEnCompras({...gasto,metodoPagoId:'ch',concepto:'PAGO CHEQUE 1234'}),false);
   for(const cambio of [{concepto:'PAGO DE CHEQUE 1234'},{proveedor:'Distinto'},{updatedAt:new Date('2026-11-11')},{id:'otro'}]) {
     assert.equal(c.incluidoEnCompras({...gasto,...cambio}),false);
   }

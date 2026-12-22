@@ -273,10 +273,93 @@ test('cheques entre bancos en una OC protegen alta, edición, abono, ajuste y pr
   assert.equal(pagos.length, 1);
   assert.equal(pagos[0].id, abono.id);
   assert.equal(pagos[0].metodoPagoId, otra.id);
+  await assert.rejects(repo.deleteAbono(pagos[0].id, order.id, user.id), /protegido por cheque/);
   assert.equal((await db.cuentaPorPagar.findUniqueOrThrow({ where })).saldo, 80);
   await processPurchaseCheque(db, distinto.id);
   assert.equal(await db.abonoCompra.count({ where }), 2);
   assert.equal((await db.cuentaPorPagar.findUniqueOrThrow({ where })).saldo, 60);
+});
+
+test('al eliminar un abono de cheque incluso como administrador conserva pago, saldo e historial', async () => {
+  const { order } = await fixture();
+  const where = { ordenCompraId: order.id };
+  const cheque = await repo.createChequeCompra({ ...where, metodoPagoId: account.id, monto: 35,
+    numeroCheque: '120', fechaCobro: new Date('2099-01-01') });
+  await processPurchaseCheque(db, cheque.id);
+  const original = await db.abonoCompra.findFirstOrThrow({ where });
+  const ctrl = new ComprasController(new ComprasService(repo));
+  const request = (rol: string) => ({ params: { id: order.id, abonoId: original.id }, user: { id: user.id, rol } });
+  let status = 200;
+  const res = { status(n: number) { status = n; return this; }, json(v: any) { return v; } };
+  const pagos = await repo.findAbonosByOrden(order.id);
+  assert.equal(pagos[0].protegidoPorCheque, true);
+  assert.equal(pagos[0].numeroCheque, '120');
+  await ctrl.eliminarAbono(request('Operador') as any, res as any);
+  assert.equal(status, 403);
+  const resultado = await ctrl.eliminarAbono(request('Administrador') as any, res as any);
+  assert.equal(status, 400);
+  assert.match((resultado as any).error.message, /protegido por cheque/);
+  assert.deepEqual(await db.abonoCompra.findUnique({ where: { id: original.id } }), original);
+  assert.equal((await db.cuentaPorPagar.findUniqueOrThrow({ where })).saldo, 65);
+  assert.equal((await db.chequeCompra.findUniqueOrThrow({ where: { id: cheque.id } })).procesado, true);
+  const log = await db.auditLog.findFirstOrThrow({ where: { userId: user.id, detalle: { contains: original.id } } });
+  assert.match(log.accion, /bloqueada/);
+  assert.equal(JSON.parse(log.detalle).abono.numeroCheque, '120');
+});
+
+test('protección distingue abonos directos de igual importe, valida el último y audita la eliminación permitida', async () => {
+  const { order } = await fixture();
+  const where = { ordenCompraId: order.id };
+  const datos = { ...where, metodoPagoId: account.id, monto: 25 };
+  const ch = await repo.createChequeCompra({ ...datos, numeroCheque: '45', fechaCobro: new Date('2099-01-01') });
+  await processPurchaseCheque(db, ch.id);
+  const directo = await repo.createAbono({ ...datos, referencia: 'Transferencia 451' });
+  await db.abonoCompra.update({ where: { id: directo.id }, data: { fecha: new Date('2020-01-01') } });
+  const otro = await repo.createAbono({ ...datos, referencia: 'Efectivo' });
+  const pagos = await repo.findAbonosByOrden(order.id);
+  assert.equal(pagos.filter(a => a.protegidoPorCheque).length, 1);
+  assert.equal(pagos.find(a => a.id === directo.id)?.protegidoPorCheque, false);
+  await assert.rejects(repo.deleteAbono(directo.id, order.id, user.id), /último/);
+  await assert.rejects(repo.deleteAbono(otro.id, order.id, 'usuario-inexistente'), /Foreign key|constraint/i);
+  assert.equal((await db.cuentaPorPagar.findUniqueOrThrow({ where })).saldo, 25);
+  await new ComprasService(repo).eliminarAbono(order.id, otro.id, user.id);
+  assert.equal(await db.abonoCompra.count({ where }), 2);
+  assert.equal((await db.cuentaPorPagar.findUniqueOrThrow({ where })).saldo, 50);
+  assert.equal(await db.auditLog.count({ where: { userId: user.id, detalle: { contains: otro.id },
+    accion: 'Eliminar abono directo' } }), 1);
+});
+
+test('el último abono directo queda bloqueado hasta el final del día de cierre en Ecuador', async t => {
+  const { order } = await fixture();
+  const dia = new Date('2098-06-30');
+  const pago = await db.abonoCompra.create({ data: { ordenCompraId: order.id, metodoPagoId: account.id,
+    monto: 20, fecha: new Date('2098-07-01T04:59:59Z') } });
+  const cierre = await db.cierreCaja.create({ data: { fechaInicio: dia, fechaFin: dia,
+    totalIngresos: 0, totalEgresos: 20, balance: -20 } });
+  t.after(async () => { await db.cierreCaja.delete({ where: { id: cierre.id } }); });
+  const ctrl = new ComprasController(new ComprasService(repo));
+  const req = { params: { id: order.id, abonoId: pago.id }, user: { id: user.id, rol: 'Administrador' } };
+  let status = 0;
+  const res = { status(n: number) { status = n; return this; }, json(v: any) { return v; } };
+  const result = await ctrl.eliminarAbono(req as any, res as any) as any;
+  assert.equal(status, 403);
+  assert.equal(result.error.code, 'PERIODO_CERRADO');
+  assert.deepEqual(await db.abonoCompra.findUnique({ where: { id: pago.id } }), pago);
+});
+
+test('protege referencias históricas, cheques sin referencia y pagos con texto libre', async () => {
+  for (const referencia of ['CHEQUE 8201', 'sin referencia', '']) {
+    const { order } = await fixture();
+    const banco = await db.metodoPago.create({ data: { nombre: randomUUID(), tipo: 'BANCO' } });
+    const datos = { ordenCompraId: order.id, metodoPagoId: banco.id, monto: 45 };
+    const pago = await repo.createAbono({ ...datos, referencia });
+    if (referencia !== 'CHEQUE 8201') {
+      await db.chequeCompra.create({ data: { ...datos, numeroCheque: '820', fechaCobro: new Date(),
+        procesado: true, estado: 'PROCESADO', referencia: 'Otra referencia' } });
+    }
+    await assert.rejects(repo.deleteAbono(pago.id, order.id, user.id), /protegido por cheque/);
+    assert.equal((await db.abonoCompra.findUniqueOrThrow({ where: { id: pago.id } })).monto, 45);
+  }
 });
 
 test('conciliación de Gastos y Compras entre meses sin modificar el historial en PostgreSQL', async () => {

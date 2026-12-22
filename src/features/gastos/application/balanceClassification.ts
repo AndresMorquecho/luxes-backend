@@ -74,10 +74,16 @@ export function coincideCheque(g: GastoManual, metodo: string, pago: PagoCompra)
   const dias = (g.fecha.getTime() - fecha.getTime()) / 86400000;
   if (!numero || !Number.isFinite(dias) || dias < 0 || dias > 7 ||
       fecha.toISOString().slice(0,7) !== g.fecha.toISOString().slice(0,7) ||
-      !new RegExp('^((PAGO DE|DCTO) CHEQUE) ' + numero + '( |$)').test(normalizar(g.concepto)) ||
-      Number(g.monto) !== pago.monto || cuenta(metodo).length < 6 || cuenta(metodo) !== cuenta(pago.metodoPago.nombre) ||
-      !proveedor || normalizar(orden.proveedor?.nombre ?? '').split(' - ')[0] !== proveedor ||
-      ['anulada', 'cancelada', 'rechazada'].includes(orden.estado)) return false;
+      !new RegExp('^(PAGO(?: DE)?|DCTO) CHEQUE ' + numero + '( |$)').test(normalizar(g.concepto)) ||
+      Number(g.monto) !== pago.monto || (g.metodoPagoId !== pago.metodoPagoId &&
+        (cuenta(metodo).length < 6 || cuenta(metodo) !== cuenta(pago.metodoPago.nombre))) ||
+      !proveedor) return false;
+  // Si el abono ya identifica el comprobante exacto de la misma cuenta y día,
+  // renombrar al proveedor o anular la orden no deshace el desembolso histórico.
+  const conciliado = dias === 0 && g.metodoPagoId === pago.metodoPagoId &&
+    pago.referencia === `Cobro Cheque N° ${numero} — Pago conciliado con ${g.id}`;
+  if (!conciliado && (normalizar(orden.proveedor?.nombre ?? '').split(' - ')[0] !== proveedor ||
+      ['anulada', 'cancelada', 'rechazada'].includes(orden.estado))) return false;
   const cheques = orden.cheques.filter(c => c.numeroCheque === numero);
   return cheques.length === 1 && cheques[0].monto === pago.monto && cheques[0].metodoPagoId === pago.metodoPagoId
     && cheques[0].procesado && cheques[0].estado === 'PROCESADO';

@@ -62,6 +62,8 @@ export interface DetalleCompraData extends DetalleCompraInput {
 }
 
 export interface AbonoCompraData {
+  protegidoPorCheque?: boolean;
+  numeroCheque?: string | null;
   id: string;
   ordenCompraId: string;
   metodoPagoId: string;
@@ -240,7 +242,7 @@ export interface ComprasRepositoryPort {
     referencia?: string;
     registradoPorUserId?: string | null;
   }): Promise<AbonoCompraData>;
-  deleteAbono(abonoId: string, ordenCompraId: string, monto: number): Promise<void>;
+  deleteAbono(abonoId: string, ordenCompraId: string, usuarioId: string): Promise<void>;
 
   // ── Cheques Posfechados ──
   createChequeCompra(input: CreateChequeInput): Promise<ChequeCompraData>;

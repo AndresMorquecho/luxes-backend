@@ -83,6 +83,23 @@ function isAdminUser(req: any): boolean {
   return rol === 'admin' || rol === 'administrador';
 }
 
+// Un gasto conciliado tiene el mismo efecto que su abono de Compras.
+// Editar su importe o versión por separado volvería a generar dos salidas.
+async function gastoVinculado(tx: Prisma.TransactionClient, id: string) {
+  await tx.$queryRaw`SELECT id FROM gastos WHERE id = ${id} FOR UPDATE`;
+  const gasto = await tx.gasto.findUnique({ where: { id }, select: { updatedAt: true } });
+  if (!gasto) return false;
+  const enlace = await tx.balanceClasificacion.findFirst({
+    where: { origen: 'gasto', movimientoId: id, version: gasto.updatedAt, abonoId: { not: null } },
+    select: { abonoId: true },
+  });
+  return !!enlace?.abonoId && !!await tx.abonoCompra.findUnique({ where: { id: enlace.abonoId }, select: { id: true } });
+}
+
+const gastoProtegido = { success: false, error: {
+  code: 'GASTO_CONCILIADO', message: 'El gasto ya está conciliado con un cheque de Compras y conserva su historial.',
+} };
+
 export class GastosController {
   // --- GASTOS CRUD ---
 
@@ -97,35 +114,24 @@ export class GastosController {
       const startDateFiltro = req.query.startDate as string || '';
       const endDateFiltro = req.query.endDate as string || '';
 
-      const [gastos, abonosCompra, nominas, anticipos] = await Promise.all([
-        prisma.gasto.findMany({
-          include: {
-            metodoPago: true,
-            registradoPor: { select: { id: true, nombre: true } },
-          },
-          orderBy: { fecha: 'desc' },
-        }),
-        prisma.abonoCompra.findMany({
-          include: {
-            metodoPago: true,
-            registradoPor: { select: { id: true, nombre: true } },
-            ordenCompra: {
-              include: {
-                proveedor: { select: { nombre: true } },
-              },
-            },
-          },
-          orderBy: { fecha: 'desc' },
-        }),
-        prisma.nominaRegistro.findMany({
-          include: { empleado: { select: { nombre: true } } },
-        }),
-        prisma.egreso.findMany({
-          where: { tipo: 'ANTICIPO' },
-          include: { empleado: { select: { nombre: true } } },
-          orderBy: { fecha: 'desc' },
-        }),
-      ]);
+      const [gastos, abonosCompra, nominas, anticipos] = await prisma.$transaction(async tx => {
+        await tx.$executeRaw`SET TRANSACTION READ ONLY`;
+        const omitidos = await gastosConciliadosEnCompras(tx);
+        const relaciones = { metodoPago: true, registradoPor: { select: { id: true, nombre: true } } } as const;
+        return Promise.all([
+          tx.gasto.findMany({
+            where: { id: { notIn: omitidos } }, include: relaciones, orderBy: { fecha: 'desc' },
+          }),
+          tx.abonoCompra.findMany({
+            include: { ...relaciones, ordenCompra: { include: { proveedor: { select: { nombre: true } } } } },
+            orderBy: { fecha: 'desc' },
+          }),
+          tx.nominaRegistro.findMany({ include: { empleado: { select: { nombre: true } } } }),
+          tx.egreso.findMany({
+            where: { tipo: 'ANTICIPO' }, include: { empleado: { select: { nombre: true } } }, orderBy: { fecha: 'desc' },
+          }),
+        ]);
+      }, { isolationLevel: 'RepeatableRead', timeout: 30000 });
 
       const gastosManual = gastos.map((g) => {
         const cat = (g.categoria || '').toLowerCase();
@@ -328,20 +334,24 @@ export class GastosController {
         return res.status(403).json({ success: false, error: { code: 'PERIODO_CERRADO', message: `No se pueden editar gastos en un período cerrado (${fi} al ${ff}). Elimine el cierre de caja primero.` } });
       }
 
-      const gasto = await prisma.gasto.update({
-        where: { id: String(id) },
-        data: {
-          concepto: b.concepto,
-          categoria: b.categoria,
-          fecha: parseGastoFecha(b.fecha),
-          monto: Number(b.monto),
-          proveedor: b.proveedor ?? '',
-          notas: b.notas ?? '',
-          proyectoId: b.proyectoId || null,
-          metodoPagoId: b.metodoPagoId || null,
-        },
-        include: { metodoPago: true },
+      const gasto = await prisma.$transaction(async tx => {
+        if (await gastoVinculado(tx, String(id))) return null;
+        return tx.gasto.update({
+          where: { id: String(id) },
+          data: {
+            concepto: b.concepto,
+            categoria: b.categoria,
+            fecha: parseGastoFecha(b.fecha),
+            monto: Number(b.monto),
+            proveedor: b.proveedor ?? '',
+            notas: b.notas ?? '',
+            proyectoId: b.proyectoId || null,
+            metodoPagoId: b.metodoPagoId || null,
+          },
+          include: { metodoPago: true },
+        });
       });
+      if (!gasto) return res.status(409).json(gastoProtegido);
 
       return res.status(200).json({ success: true, data: gasto });
     } catch (error) {
@@ -371,9 +381,11 @@ export class GastosController {
           return res.status(403).json({ success: false, error: { code: 'PERIODO_CERRADO', message: `No se pueden eliminar gastos en un período cerrado (${fi} al ${ff}). Elimine el cierre de caja primero.` } });
         }
       }
-      await prisma.gasto.delete({
-        where: { id: String(id) },
+      const eliminado = await prisma.$transaction(async tx => {
+        if (await gastoVinculado(tx, String(id))) return null;
+        return tx.gasto.delete({ where: { id: String(id) } });
       });
+      if (!eliminado) return res.status(409).json(gastoProtegido);
       return res.status(200).json({ success: true, data: { id } });
     } catch (error) {
       console.error('[gastos/remove]', error);

@@ -2,6 +2,50 @@ import type { Prisma, PrismaClient } from '@prisma/client';
 import { mismaCuenta, numeroEnAbono } from '../utils/cheque.js';
 import { lockOrder, money } from '../../features/compras/infrastructure/adapters/persistence/compraLifecycle.js';
 
+// La pantalla y el borrado usan la misma decisión. Al borrar, leer de nuevo
+// bajo el bloqueo de la orden para cubrir cobros simultáneos del programador.
+export async function abonosConProteccion(tx: Prisma.TransactionClient, ordenCompraId: string) {
+  const abonos = await tx.abonoCompra.findMany({
+    where: { ordenCompraId }, orderBy: [{ fecha: 'desc' }, { id: 'desc' }],
+    include: { metodoPago: true, registradoPor: { select: { id: true, nombre: true } } },
+  });
+  if (!abonos.length) return [];
+  const orden = await tx.ordenCompra.findUniqueOrThrow({
+    where: { id: ordenCompraId },
+    select: {
+      proveedor: { select: { nombre: true } },
+      cheques: {
+        where: { OR: [{ procesado: true }, { estado: 'PROCESADO' }] },
+        select: { monto: true, numeroCheque: true, referencia: true },
+      },
+    },
+  });
+  const enlaces = await tx.balanceClasificacion.findMany({
+    where: { abonoId: { in: abonos.map(a => a.id) } }, select: { abonoId: true },
+  });
+  const vinculados = new Set(enlaces.map(f => f.abonoId));
+  const coincidencias = abonos.map(a => {
+    const ref = a.referencia?.trim();
+    const numero = numeroEnAbono(ref, orden.proveedor?.nombre);
+    const cheque = orden.cheques.find(c => money(c.monto) === money(a.monto) && (
+      numero === c.numeroCheque || ref === c.numeroCheque || (!!ref && ref === c.referencia?.trim()) ||
+      ref?.split(' — ', 1)[0] === 'Cobro Cheque N° ' + c.numeroCheque));
+    return { cheque, numero };
+  });
+  // Algunos cheques históricos se cobraron con referencia libre o en blanco.
+  // Proteger los candidatos ambiguos sólo si queda un cheque sin identificar.
+  const sinIdentificar = new Set(orden.cheques.filter(c => !coincidencias.some(({ cheque }) =>
+    cheque?.numeroCheque === c.numeroCheque && money(cheque.monto) === money(c.monto)))
+    .map(c => money(c.monto)));
+  return abonos.map((abono, i) => {
+    const { cheque, numero } = coincidencias[i];
+    return {
+      ...abono, numeroCheque: cheque?.numeroCheque ?? numero ?? null,
+      protegidoPorCheque: !!cheque || !!numero || vinculados.has(abono.id) || sinIdentificar.has(money(abono.monto)),
+    };
+  });
+}
+
 export async function syncPurchaseBalance(tx: Prisma.TransactionClient, orderId: string) {
   const cxp = await tx.cuentaPorPagar.findUnique({ where: { ordenCompraId: orderId } });
   if (!cxp || cxp.estado === 'anulada') return;
