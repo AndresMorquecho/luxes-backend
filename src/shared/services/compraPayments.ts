@@ -14,42 +14,59 @@ export async function syncPurchaseBalance(tx: Prisma.TransactionClient, orderId:
 type PagoCheque = { ordenCompraId: string; metodoPagoId: string; monto: number };
 type NuevoPago = PagoCheque & { referencia?: string; registradoPorUserId?: string | null };
 
-// El llamador mantiene bloqueada la orden. Los métodos de corriente y
-// cheques pueden designar la misma cuenta en el catálogo.
-async function metodosDeCuenta(tx: Prisma.TransactionClient, id: string) {
-  const metodos = await tx.metodoPago.findMany({ select: { id: true, nombre: true, tipo: true } });
-  const origen = metodos.find(m => m.id === id);
-  return metodos.filter(m => m.id === id || mismaCuenta(origen, m)).map(m => m.id);
+// El llamador mantiene bloqueada la orden. Comparar entre bancos no
+// cambia el método en el que se contabiliza el abono.
+const metodosComparables = (a: { id: string; tipo: string }, b: { id: string; tipo: string }) =>
+  a.id === b.id || (a.tipo === 'BANCO' && b.tipo === 'BANCO');
+
+async function proveedorDeOrden(tx: Prisma.TransactionClient, id: string) {
+  const orden = await tx.ordenCompra.findUniqueOrThrow({
+    where: { id }, select: { proveedor: { select: { nombre: true } } },
+  });
+  return orden.proveedor?.nombre;
 }
 
-async function abonoDeCheque(tx: Prisma.TransactionClient, pago: PagoCheque, numero: string) {
-  const metodos = await metodosDeCuenta(tx, pago.metodoPagoId);
+async function abonoDeCheque(tx: Prisma.TransactionClient, pago: PagoCheque, numero: string, proveedor?: string) {
   const abonos = await tx.abonoCompra.findMany({
-    where: { ordenCompraId: pago.ordenCompraId, metodoPagoId: { in: metodos }, monto: pago.monto },
-    select: { referencia: true },
+    where: { ordenCompraId: pago.ordenCompraId, referencia: { not: null } },
+    select: { monto: true, referencia: true, metodoPago: { select: { id: true, tipo: true } } },
   });
-  // La búsqueda por subcadena confundía, por ejemplo, el 12 con el 123.
-  return abonos.some(a => numeroEnAbono(a.referencia) === numero);
+  const posibles = abonos.filter(a => money(a.monto) === money(pago.monto) &&
+    numeroEnAbono(a.referencia, proveedor) === numero);
+  if (!posibles.length) return false;
+  const metodo = await tx.metodoPago.findUniqueOrThrow({ where: { id: pago.metodoPagoId } });
+  return posibles.some(a => metodosComparables(metodo, a.metodoPago));
 }
 
 export async function validarChequeUnico(
-  tx: Prisma.TransactionClient, ordenCompraId: string, metodoPagoId: string, numeroCheque: string, excepto?: string,
+  tx: Prisma.TransactionClient, ordenCompraId: string, metodoPagoId: string, numeroCheque: string,
+  monto: number, excepto?: string,
 ) {
   if (!numeroCheque.trim()) throw new Error('Se requiere el número de cheque.');
-  const metodos = await metodosDeCuenta(tx, metodoPagoId);
-  const existente = await tx.chequeCompra.findFirst({
-    where: { ordenCompraId, metodoPagoId: { in: metodos }, numeroCheque, estado: { not: 'CANCELADO' },
+  const existentes = await tx.chequeCompra.findMany({
+    where: { ordenCompraId, numeroCheque, estado: { not: 'CANCELADO' },
       ...(excepto && { id: { not: excepto } }) },
-    select: { id: true },
+    select: { monto: true, metodoPago: { select: { id: true, nombre: true, tipo: true } } },
   });
-  if (existente) throw new Error('El cheque ya está registrado en esta orden y cuenta.');
+  if (!existentes.length) return;
+  const metodo = await tx.metodoPago.findUniqueOrThrow({ where: { id: metodoPagoId } });
+  if (existentes.some(c => c.metodoPago.id === metodo.id || mismaCuenta(metodo, c.metodoPago) ||
+      (metodosComparables(metodo, c.metodoPago) && money(c.monto) === money(monto)))) {
+    throw new Error('El cheque ya está registrado en esta orden.');
+  }
+}
+
+export async function validarAbonoCheque(tx: Prisma.TransactionClient, data: NuevoPago) {
+  if (!data.referencia || !/cheque/i.test(data.referencia)) return;
+  const proveedor = await proveedorDeOrden(tx, data.ordenCompraId);
+  const numero = numeroEnAbono(data.referencia, proveedor);
+  if (numero && await abonoDeCheque(tx, data, numero, proveedor)) {
+    throw new Error('El abono de este cheque ya está registrado en la orden.');
+  }
 }
 
 export async function addPurchasePayment(tx: Prisma.TransactionClient, data: NuevoPago) {
-  const numero = numeroEnAbono(data.referencia);
-  if (numero && await abonoDeCheque(tx, data, numero)) {
-    throw new Error('El abono de este cheque ya está registrado en la orden.');
-  }
+  await validarAbonoCheque(tx, data);
   return registrarPago(tx, data);
 }
 
@@ -66,9 +83,11 @@ export async function processPurchaseCheque(db: PrismaClient, id: string) {
     await lockOrder(tx, ref.ordenCompraId);
     const cheque = await tx.chequeCompra.findUniqueOrThrow({ where: { id } });
     if (cheque.procesado || cheque.estado !== 'PENDIENTE') return cheque;
-    const order = await tx.ordenCompra.findUniqueOrThrow({ where: { id: cheque.ordenCompraId } });
+    const order = await tx.ordenCompra.findUniqueOrThrow({
+      where: { id: cheque.ordenCompraId }, select: { estado: true, proveedor: { select: { nombre: true } } },
+    });
     if (order.estado === 'anulada') return tx.chequeCompra.update({ where: { id }, data: { estado: 'CANCELADO' } });
-    const existing = await abonoDeCheque(tx, cheque, cheque.numeroCheque);
+    const existing = await abonoDeCheque(tx, cheque, cheque.numeroCheque, order.proveedor?.nombre);
     if (!existing) await registrarPago(tx, { ordenCompraId: cheque.ordenCompraId, metodoPagoId: cheque.metodoPagoId, monto: cheque.monto, referencia: `Cobro Cheque N° ${cheque.numeroCheque}${cheque.referencia ? ` — ${cheque.referencia}` : ''}`, registradoPorUserId: cheque.registradoPorUserId });
     else await syncPurchaseBalance(tx, cheque.ordenCompraId);
     return tx.chequeCompra.update({ where: { id }, data: { estado: 'PROCESADO', procesado: true, notificado: true }, include: { ordenCompra: { include: { proveedor: true } }, metodoPago: true } });

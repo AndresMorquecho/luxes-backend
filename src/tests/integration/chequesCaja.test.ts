@@ -57,25 +57,25 @@ function confirmar(cierre: any) {
   } };
 }
 
-test('concilia en caja, movimientos y saldos, incluso en otro mes y con dos métodos de la misma cuenta', async t => {
+test('concilia en caja, movimientos y saldos, incluso en otro mes y con cuentas de bancos distintos', async t => {
   const ref = randomUUID();
   // La base impide borrar usuarios para preservar autorías. Reutilizar el de pruebas.
   const usuario = await db.user.upsert({
     where: { username: 'caja-qa' }, update: {},
     create: { nombre: 'Caja QA', username: 'caja-qa', email: 'caja-qa@example.test', passwordHash: 'test', rol: 'Administrador' },
   });
-  const proveedor = await db.proveedor.create({ data: { nombre: 'Empresa ' + ref } });
+  const proveedor = await db.proveedor.create({ data: { nombre: 'ABC ' + ref + ' S.A.' } });
   const titular = 'Banco ' + ref + ' - 1234567';
-  const corriente = await db.metodoPago.create({ data: { nombre: titular + ' CORRIENTE', tipo: 'BANCO' } });
+  const corriente = await db.metodoPago.create({ data: { nombre: 'Otro banco ' + ref + ' CORRIENTE', tipo: 'BANCO' } });
   const cheques = await db.metodoPago.create({ data: { nombre: titular + ' - CHEQUES', tipo: 'BANCO' } });
   const oc = await db.ordenCompra.create({ data: {
     numero: ref, proveedorId: proveedor.id, usuarioId: usuario.id, fecha: new Date(enero.desde),
     estado: 'aprobada', total: 900, subtotal: 900,
   } });
-  const concepto = 'PAGO DE CHEQUE 350';
+  const concepto = 'DCTO CHEQUE ABC 350';
   const registro = { monto: 450, metodoPagoId: cheques.id, ordenCompraId: oc.id };
   const gasto = { monto: 450, metodoPagoId: corriente.id, fecha: new Date(enero.desde),
-    proveedor: proveedor.nombre, concepto, id: ref };
+    proveedor: 'ABC ' + ref, concepto, id: ref };
   const cobro = new Date('2097-02-02T03:00:00Z'); // 1 de febrero en Ecuador
   const guardados: string[] = [];
   t.after(async () => {

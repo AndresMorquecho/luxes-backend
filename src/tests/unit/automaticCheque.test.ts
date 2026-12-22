@@ -49,14 +49,19 @@ test('reconoce un número completo y no interpreta comisiones, series ni importe
   assert.equal(numeroEnAbono('Cobro Cheque N° 00123'), '00123');
 });
 
-test('solo el mismo número, cuenta bancaria, beneficiario, centavos y cheque procesado de una OC vigente', () => {
+test('exige número, cuentas bancarias, beneficiario, centavos y cheque procesado de una OC vigente', () => {
   assert.equal(incluido(), true);
   assert.equal(incluido({ ...g, metodoPagoId: 'ch', proveedor: 'Prueba - G S.A' }), true);
   assert.equal(incluido(g, [{ ...pago, metodoPagoId: 'cta' }]), true);
+  for (const metodoPagoId of ['otra', 'otroBanco']) {
+    assert.equal(incluido({ ...g, metodoPagoId }), true);
+    assert.equal(incluido(g, [{ ...pago, metodoPagoId }]), true);
+  }
+  assert.equal(incluido(g, [{ ...pago, metodoPagoId: 'efectivo' }]), false);
   assert.equal(incluido(g, []), false);
   assert.equal(incluido(g, [pago, { ...pago, id: 'otro' }]), false);
   for (const cambio of [{ proveedor: '' }, { proveedor: 'Prueba B' }, { concepto: 'CHEQUE 12' },
-    { monto: 81.11 }, { metodoPagoId: 'otra' }, { metodoPagoId: 'otroBanco' }, { metodoPagoId: 'efectivo' },
+    { monto: 81.11 }, { metodoPagoId: 'inexistente' }, { metodoPagoId: 'efectivo' },
     { fecha: new Date('2026-10-01') }, { fecha: new Date('2027-02-09') }]) {
     assert.equal(incluido({ ...g, ...cambio }), false, JSON.stringify(cambio));
   }
@@ -70,15 +75,61 @@ test('solo el mismo número, cuenta bancaria, beneficiario, centavos y cheque pr
   }
 });
 
-test('respeta el historial y reconoce un nuevo registro aun si usa una fecha anterior', () => {
+test('concilia históricos y retroactivos y respeta las clasificaciones explícitas', () => {
   const antes = new Date('2026-11-01');
   const original = { ...g, fecha: antes, createdAt: antes };
   const abono = { ...pago, fecha: antes };
-  assert.equal(incluido(original, [abono]), false);
+  assert.equal(incluido(original, [abono]), true);
   assert.equal(incluido({ ...original, createdAt: fecha }, [abono]), true);
   assert.equal(candidatosDeCheque([g], new Set([g.id])).size, 0);
   assert.equal(incluido({ ...g, fecha: cheque.fechaEmision }), true);
   assert.equal(incluido({ ...g, fecha: new Date('2027-02-08') }), true);
+});
+
+test('reconoce la sigla del beneficiario entre bancos sin inferir pagos por importe o factura', () => {
+  const proveedor = 'ABC Gráfica';
+  const gasto = { ...g, proveedor, concepto: 'DCTO CHEQUE ABC 259', metodoPagoId: 'otroBanco' };
+  const cobro = { ...pago, referencia: 'Cobro Cheque N° 259 — pedido 71744',
+    ordenCompra: { ...orden, proveedor: { nombre: 'ABC GRAFICA S.A.' },
+      cheques: [{ ...cheque, numeroCheque: '259' }] } };
+  assert.equal(incluido(gasto, [cobro]), true);
+  assert.equal(incluido({ ...gasto, concepto: 'Cheque ABC N° 259' }, [cobro]), true);
+  assert.equal(incluido({ ...gasto, concepto: 'Cheque ABC #259' }, [cobro]), true);
+  assert.equal(incluido(gasto, [{ ...cobro, referencia: 'Cheque ABC 259' }]), true);
+  assert.equal(incluido({ ...gasto, proveedor: 'ABC Papel' }, [cobro]), false);
+  for (const texto of ['DCTO CHEQUE XYZ 259', 'DCTO CHEQUE ABC 2590', 'CHEQUE ABC 0259',
+    'CHEQUE ABC 259 Y 260', 'COMISION CHEQUE ABC 259', 'FACT 259', 'CHEQUE FACTURA 259']) {
+    assert.equal(incluido({ ...gasto, concepto: texto }, [cobro]), false, texto);
+  }
+});
+
+test('una referencia repartida en varias órdenes conserva cada importe y exige un abono inequívoco', () => {
+  const parcial = { ...pago, id: 'parcial', ordenCompraId: 'otra', metodoPagoId: 'otroBanco', monto: 20,
+    ordenCompra: { ...orden, cheques: [{ ...cheque, monto: 20, metodoPagoId: 'otroBanco' }] } };
+  assert.equal(incluido(g, [pago, parcial]), true);
+  assert.equal(incluido({ ...g, monto: 20 }, [pago, parcial]), true);
+  assert.equal(incluido({ ...g, monto: 101.10 }, [pago, parcial]), false);
+  assert.equal(incluido(g, [pago, { ...pago, id: 'igual', ordenCompraId: 'otra', metodoPagoId: 'otra' }]), false);
+});
+
+test('un abono reservado o con dos gastos compatibles en meses distintos no se aplica de nuevo', async () => {
+  const { clasificarMovimientos } = await import('../../features/gastos/application/balanceClassification.js');
+  const otro = { ...g, id: 'otro', fecha: new Date('2027-02-02'), metodoPagoId: 'otra' };
+  let todos = [g, otro];
+  let enlaces: { movimientoId: string; abonoId: string }[] = [];
+  const db = {
+    metodoPago: { findMany: async () => metodos }, balanceClasificacion: { findMany: async () => enlaces },
+    gasto: { findMany: async () => todos }, abonoCompra: { findMany: async () => [pago] },
+  } as unknown as Prisma.TransactionClient;
+  for (const periodo of [[g], [otro], todos]) {
+    const c = await clasificarMovimientos(db, [], periodo);
+    for (const manual of periodo) assert.equal(c.incluidoEnCompras(manual), false);
+  }
+  todos = [g];
+  enlaces = [{ movimientoId: 'anterior', abonoId: pago.id }];
+  assert.equal((await clasificarMovimientos(db, [], todos)).incluidoEnCompras(g), false);
+  enlaces = [];
+  assert.equal((await clasificarMovimientos(db, [], todos)).incluidoEnCompras(g), true);
 });
 
 test('Inicio y Balances cuentan una sola salida al cruzar de mes, en ambos órdenes y al retirar el abono', async () => {

@@ -247,6 +247,38 @@ test('números completos en la misma orden, cuenta y monto, incluso con registro
   assert.equal((await db.cuentaPorPagar.findUniqueOrThrow({ where })).saldo, 40);
 });
 
+test('cheques entre bancos en una OC protegen alta, edición, abono, ajuste y procesamiento', async () => {
+  const { order } = await fixture();
+  const nombre = 'ABC ' + randomUUID();
+  const proveedor = await db.proveedor.create({ data: { nombre: nombre + ' S.A.' } });
+  await db.ordenCompra.update({ where: { id: order.id }, data: { proveedorId: proveedor.id } });
+  const cuentas = await Promise.all(['Ahorros', 'Corriente', 'Cheques'].map(nombre =>
+    db.metodoPago.create({ data: { nombre: nombre + randomUUID(), tipo: 'BANCO' } })));
+  const where = { ordenCompraId: order.id };
+  const data = { ...where, monto: 20, numeroCheque: '259', fechaCobro: new Date('2099-03-10') };
+  const intentos = await Promise.allSettled(cuentas.map(m =>
+    repo.createChequeCompra({ ...data, metodoPagoId: m.id })));
+  assert.equal(intentos.filter(r => r.status === 'fulfilled').length, 1);
+  const cheque = await db.chequeCompra.findFirstOrThrow({ where });
+  const [otra, tercera] = cuentas.filter(m => m.id !== cheque.metodoPagoId);
+  const distinto = await repo.createChequeCompra({ ...data, metodoPagoId: otra.id, numeroCheque: '2590' });
+  await assert.rejects(repo.updateChequeCompra(distinto.id, { numeroCheque: '259' }), /ya está/);
+  const abono = await repo.createAbono({ ...where, metodoPagoId: otra.id, monto: 20, referencia: 'DCTO CHEQUE ABC 259' });
+  await Promise.all([processPurchaseCheque(db, cheque.id), processPurchaseCheque(db, cheque.id)]);
+  await assert.rejects(repo.createAbono({ ...where, metodoPagoId: tercera.id, monto: 20,
+    referencia: 'Cheque #259' }), /ya está/);
+  await assert.rejects(repo.updateOrden(order.id, { registrarAbonoAjuste: true, metodoPagoId: tercera.id,
+    abonoMonto: 20, abonoReferencia: 'Cheque 259' }), /ya está/);
+  const pagos = await db.abonoCompra.findMany({ where });
+  assert.equal(pagos.length, 1);
+  assert.equal(pagos[0].id, abono.id);
+  assert.equal(pagos[0].metodoPagoId, otra.id);
+  assert.equal((await db.cuentaPorPagar.findUniqueOrThrow({ where })).saldo, 80);
+  await processPurchaseCheque(db, distinto.id);
+  assert.equal(await db.abonoCompra.count({ where }), 2);
+  assert.equal((await db.cuentaPorPagar.findUniqueOrThrow({ where })).saldo, 60);
+});
+
 test('conciliación de Gastos y Compras entre meses sin modificar el historial en PostgreSQL', async () => {
   const { getBalancesReportData } = await import('../../features/gastos/application/balancesReport.js');
   const { dashboardCash } = await import('../../features/gastos/application/dashboardCash.js');

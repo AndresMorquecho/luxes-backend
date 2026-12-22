@@ -2,6 +2,7 @@ import type { BalanceClasificacion, Prisma } from '@prisma/client';
 import { getEcuadorDateString } from '../../../shared/utils/dateOnly.js';
 import { expenseCategory, type BalancePeriod } from './balanceRules.js';
 import { candidatosDeCheque, gastosDeCheques, pagoCheque } from './automaticCheque.js';
+import { esCategoriaNomina } from './payrollCash.js';
 export { pagoCheque };
 
 // Una salida de caja puede ser un préstamo, una transferencia o la devolución
@@ -83,14 +84,14 @@ export function coincideCheque(g: GastoManual, metodo: string, pago: PagoCompra)
 }
 
 export async function clasificadorPeriodo(
-  db: Prisma.TransactionClient, period: BalancePeriod, generales: (GastoManual & { createdAt: Date })[],
+  db: Prisma.TransactionClient, period: BalancePeriod, generales: GastoManual[],
 ) {
   const filas = await db.balanceClasificacion.findMany({ where: { fecha: period.calendar } });
   return clasificarMovimientos(db, filas, generales);
 }
 
 export async function clasificarMovimientos(
-  db: Prisma.TransactionClient, filas: BalanceClasificacion[], generales: (GastoManual & { createdAt: Date })[],
+  db: Prisma.TransactionClient, filas: BalanceClasificacion[], generales: GastoManual[],
 ) {
   const gastos = filas.filter(f => f.origen === 'gasto');
   const claves = gastos.flatMap(f => f.abonoId ? [f.abonoId] : []);
@@ -105,7 +106,27 @@ export async function clasificarMovimientos(
   const pagos = await db.abonoCompra.findMany({ where: { OR: filtros }, include: pagoCheque });
   const metodos = await db.metodoPago.findMany({ select: { id: true, nombre: true, tipo: true } });
   const historico = crearClasificador(filas, pagos, metodos);
-  const automaticos = gastosDeCheques(candidatos, pagos, metodos);
+  if (!numeros.length || !pagos.length) return historico;
+
+  // La unicidad se comprueba también fuera del filtro de fecha y cuenta.
+  // Reservar los abonos con vínculo explícito para su asiento de origen.
+  const importes = [...new Set([...candidatos.keys()].map(g => Number(g.monto)))];
+  const relacionados = await db.gasto.findMany({
+    where: { monto: { in: importes }, concepto: { contains: 'cheque', mode: 'insensitive' }, metodoPagoId: { not: null } },
+    select: { id: true, fecha: true, concepto: true, monto: true, categoria: true, metodoPagoId: true,
+      proveedor: true },
+  });
+  const enlaces = await db.balanceClasificacion.findMany({
+    where: { origen: 'gasto', OR: [
+      { abonoId: { in: pagos.map(p => p.id) } },
+      { movimientoId: { in: relacionados.map(g => g.id) } },
+    ] },
+    select: { movimientoId: true, abonoId: true },
+  });
+  const reservados = new Set(enlaces.map(f => f.abonoId));
+  const globales = candidatosDeCheque(relacionados.filter(g => !esCategoriaNomina(g.categoria)),
+    new Set(enlaces.map(f => f.movimientoId)));
+  const automaticos = gastosDeCheques(globales, pagos.filter(p => !reservados.has(p.id)), metodos);
   return {
     ...historico,
     incluidoEnCompras: (g: GastoManual) => automaticos.has(g.id) || historico.incluidoEnCompras(g),

@@ -1,6 +1,6 @@
 import { saldosPorMetodo } from '../../../../gastos/application/bankBalances.js';
 import { fechaDeCobro } from '../../../../../shared/utils/cheque.js';
-import { addPurchasePayment, processPurchaseCheque, syncPurchaseBalance, validarChequeUnico } from '../../../../../shared/services/compraPayments.js';
+import { addPurchasePayment, processPurchaseCheque, syncPurchaseBalance, validarAbonoCheque, validarChequeUnico } from '../../../../../shared/services/compraPayments.js';
 import { lockOrder } from './compraLifecycle.js';
 import { receiveOrder, createRoll, cancellationPreview, cancelOrder, type RecepcionInput, type AnulacionInput } from './compraLifecycle.js';
 import { PrismaClient } from '@prisma/client';
@@ -572,7 +572,9 @@ export class PrismaComprasAdapter implements ComprasRepositoryPort {
       ? (Number(data.abonoMonto) || 0)
       : 0;
     if (abonoMonto > 0 && data.metodoPagoId) {
-      // Registrar el abono
+      await validarAbonoCheque(this.prisma, {
+        ordenCompraId: id, metodoPagoId: data.metodoPagoId, monto: abonoMonto, referencia: data.abonoReferencia,
+      });
       await this.prisma.abonoCompra.create({
         data: {
           ordenCompraId: id,
@@ -852,7 +854,7 @@ export class PrismaComprasAdapter implements ComprasRepositoryPort {
       await lockOrder(tx, input.ordenCompraId);
       const order = await tx.ordenCompra.findUniqueOrThrow({ where: { id: input.ordenCompraId } });
       if (order.estado === 'anulada') throw new Error('No se pueden emitir cheques para una orden anulada.');
-      await validarChequeUnico(tx, input.ordenCompraId, input.metodoPagoId, input.numeroCheque);
+      await validarChequeUnico(tx, input.ordenCompraId, input.metodoPagoId, input.numeroCheque, input.monto);
       return tx.chequeCompra.create({
         data: {
           ordenCompraId: input.ordenCompraId,
@@ -905,7 +907,8 @@ export class PrismaComprasAdapter implements ComprasRepositoryPort {
       const cheque = await tx.chequeCompra.findUniqueOrThrow({ where: { id }, include: { ordenCompra: true } });
       if (cheque.procesado || cheque.estado !== 'PENDIENTE' || cheque.ordenCompra.estado === 'anulada') throw new Error('Solo se pueden editar cheques pendientes de órdenes vigentes.');
       if (data.monto !== undefined && (!Number.isFinite(data.monto) || data.monto <= 0)) throw new Error('El monto debe ser mayor a cero.');
-      await validarChequeUnico(tx, ref.ordenCompraId, data.metodoPagoId ?? cheque.metodoPagoId, data.numeroCheque ?? cheque.numeroCheque, id);
+      await validarChequeUnico(tx, ref.ordenCompraId, data.metodoPagoId ?? cheque.metodoPagoId,
+        data.numeroCheque ?? cheque.numeroCheque, data.monto ?? cheque.monto, id);
       return tx.chequeCompra.update({ where: { id }, data, include: {
         ordenCompra: { include: { proveedor: true } }, metodoPago: true,
         registradoPor: { select: { id: true, nombre: true } },

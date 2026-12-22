@@ -3,7 +3,7 @@ import { clasificarMovimientos } from './balanceClassification.js';
 import { esCategoriaNomina } from './payrollCash.js';
 
 // Misma regla de Inicio y Balances. El abono gana incluso cuando pertenece
-// a otra fecha o al método de cheques de la misma cuenta corriente.
+// a otra fecha o a una cuenta bancaria diferente.
 // Nunca filtrar el abono por el rango o el método del gasto manual.
 export async function gastosConciliadosEnCompras(
   db: Prisma.TransactionClient, fecha?: { gte?: Date; lt: Date },
@@ -11,7 +11,7 @@ export async function gastosConciliadosEnCompras(
   const candidatos = await db.gasto.findMany({
     where: { fecha, concepto: { contains: 'cheque', mode: 'insensitive' }, metodoPagoId: { not: null } },
     select: { id: true, fecha: true, concepto: true, monto: true, categoria: true, metodoPagoId: true,
-      proveedor: true, updatedAt: true, createdAt: true },
+      proveedor: true, updatedAt: true },
   });
   const generales = candidatos.filter(g => !esCategoriaNomina(g.categoria));
   if (!generales.length) return [];

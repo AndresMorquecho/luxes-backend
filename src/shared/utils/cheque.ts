@@ -19,15 +19,28 @@ export const normalizar = (valor: string) => valor.normalize('NFD').replace(/[\u
 
 const referencia = /^(?:(?:PAGO|PAGADO|COBRO|SE COBRO|DCTO|DESCUENTO|DSCUENTO|ABONO)(?: DE)? )?CHEQUE(?: POSFECHADO)?\s*(?:N(?:[°º]|O|RO|UMERO)?\.?\s*)?[#:]?\s*(\d+)(?: FACT(?:URA)?\.? ?[#:]? ?\d+(?:-\d+)*)?$/;
 
-export function numeroEnCheque(texto?: string | null) {
-  return referencia.exec(normalizar(texto ?? ''))?.[1];
+// Sólo quitar sufijos jurídicos completos, nunca partes del nombre comercial.
+export function nombreProveedor(valor: string) {
+  return normalizar(valor).replace(/(?: - (?:G )?| )S\.? ?A\.?$/, '').trim();
+}
+
+export function numeroEnCheque(texto?: string | null, proveedor?: string) {
+  const concepto = normalizar(texto ?? '');
+  const directo = referencia.exec(concepto);
+  if (directo || !proveedor) return directo?.[1];
+
+  // «DCTO CHEQUE ABC 259» sólo si ABC identifica al proveedor del asiento.
+  const sigla = /\bCHEQUE ([A-Z]{2,}) /.exec(concepto)?.[1];
+  if (!sigla || sigla !== nombreProveedor(proveedor).split(' ')[0] ||
+      ['FACT', 'FACTURA', 'COMISION', 'ANULADO'].includes(sigla)) return undefined;
+  return referencia.exec(concepto.replace('CHEQUE ' + sigla + ' ', 'CHEQUE '))?.[1];
 }
 
 // El sistema añade una observación libre tras la raya al procesar el cheque.
 // El identificador debe coincidir completo incluso si es alfanumérico.
-export function numeroEnAbono(texto?: string | null) {
+export function numeroEnAbono(texto?: string | null, proveedor?: string) {
   const principal = (texto ?? '').split(' — ', 1)[0].trim();
-  return numeroEnCheque(principal) ?? /^Cobro Cheque N° ([a-zA-Z0-9_-]+)$/.exec(principal)?.[1];
+  return numeroEnCheque(principal, proveedor) ?? /^Cobro Cheque N° ([a-zA-Z0-9_-]+)$/.exec(principal)?.[1];
 }
 
 export type Cuenta = { id: string; tipo: string; nombre: string };
