@@ -1,4 +1,5 @@
 import type { Prisma } from '@prisma/client';
+import { numeroEnAbono } from '../../../shared/utils/cheque.js';
 import { getEcuadorDateString } from '../../../shared/utils/dateOnly.js';
 import { type BalancePeriod, paymentInPeriod, paymentMonth, saleBalance, summarizeSurveys, roundMoney, roleCutoff } from './balanceRules.js';
 import { clasificadorPeriodo, movimientosDeCaja } from './balanceClassification.js';
@@ -8,6 +9,32 @@ import { leerRoles } from '../../nomina/application/payrollRead.js';
 import { cashByRole, otherPaymentMonths, payrollCash } from './payrollCash.js';
 
 const MONTHS = ['ENE','FEB','MAR','ABR','MAY','JUN','JUL','AGO','SEP','OCT','NOV','DIC'];
+
+const relacionesCompra = {
+  abonos: true, cuentaPorPagar: true,
+  cheques: { select: { procesado: true, estado: true, monto: true, numeroCheque: true, metodoPagoId: true } },
+} as const;
+
+type Compra = Prisma.OrdenCompraGetPayload<{ include: typeof relacionesCompra }>;
+
+// Compras cerraba saldos de hasta 0,009 antes de redondear el total a centavos.
+// Exigir el pago al corte y el cheque de la misma cuenta. Una ficha repetida
+// en otro banco no acredita dinero adicional ni invalida el abono original.
+function esRedondeoDeCheque(oc: Compra, hasta: string) {
+  const cxp = oc.cuentaPorPagar;
+  if (oc.estadoPago !== 'pagado' || cxp?.estado !== 'pagado' || cxp.saldo !== 0 ||
+      cxp.montoTotal !== oc.total || cxp.montoPagado !== cxp.montoTotal || oc.abonos.length !== 1) return false;
+
+  const pago = oc.abonos[0];
+  const fecha = getEcuadorDateString(pago.fecha);
+  const diferencia = oc.total - pago.monto;
+  if (!fecha || fecha > hasta || pago.monto <= 0 || roundMoney(pago.monto) !== pago.monto ||
+      diferencia <= 0 || diferencia > 0.009) return false;
+
+  const numero = numeroEnAbono(pago.referencia);
+  return !!numero && oc.cheques.some(c => c.procesado && c.estado === 'PROCESADO' &&
+    c.numeroCheque === numero && c.metodoPagoId === pago.metodoPagoId && c.monto === pago.monto);
+}
 
 // Las señales de control interno no son hechos contables ni forman parte de la respuesta HTTP.
 export function balancesForDisplay(report: Awaited<ReturnType<typeof getBalancesReportData>>) {
@@ -151,7 +178,7 @@ export async function getBalancesReportData(db: Prisma.TransactionClient, period
       // --- 6. GASTOS (DEVENGADOS) Y EGRESOS (PAGOS REALES) POR CATEGORÍA, MES Y SEMANA ---
       const ocs = (await db.ordenCompra.findMany({
         where: { fecha: period.payments },
-        include: { abonos: true, cuentaPorPagar: true, cheques: { select: { procesado: true, monto: true } } }
+        include: relacionesCompra
       })).filter(oc => paymentInPeriod(oc.fecha, period));
 
       const nominas = await leerRoles(db, { fechaFin: period.calendar });
@@ -319,7 +346,7 @@ export async function getBalancesReportData(db: Prisma.TransactionClient, period
       }
 
       // --- 8. CUENTAS POR PAGAR (COMPRAS) POR MES ---
-      const ctasPorPagarPorMes: Record<string, { total: number; pagado: number; pendiente: number }> = {};
+      const ctasPorPagarPorMes: Record<string, { total: number; pagado: number; pendiente: number; redondeo?: number }> = {};
       let abonosAnuladas = 0, saldosConservados = 0, excesoCompras = 0;
       for (const oc of ocs) {
         const month = MES_UTC[paymentMonth(oc.fecha)];
@@ -342,7 +369,11 @@ export async function getBalancesReportData(db: Prisma.TransactionClient, period
         const item = ctasPorPagarPorMes[month];
         item.total = roundMoney(item.total + (canceled ? pending : total));
         item.pagado = roundMoney(item.pagado + (canceled ? 0 : pagadoVal));
-        item.pendiente = roundMoney(item.pendiente + pending);
+        if (!canceled && pending === 0.01 && esRedondeoDeCheque(oc, period.hasta)) {
+          item.redondeo = roundMoney((item.redondeo ?? 0) + pending);
+        } else {
+          item.pendiente = roundMoney(item.pendiente + pending);
+        }
       }
 
       const monthsList = ['ENE', 'FEB', 'MAR', 'ABR', 'MAY', 'JUN', 'JUL', 'AGO', 'SEP', 'OCT', 'NOV', 'DIC'];

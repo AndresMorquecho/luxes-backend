@@ -93,6 +93,72 @@ test('los pagos de otros roles, anticipos, gastos manuales y compras se cuentan 
   assert.equal(r.comprasDetalle.abonosAnuladas,2);
 });
 
+function ordenLiquidada(total: number, monto: number) {
+  const cheque = { numeroCheque: '731', monto, estado: 'PROCESADO', procesado: true, metodoPagoId: 'ch' };
+  return {
+    fecha: new Date('2026-07-28'), total, estado: 'recibida', estadoPago: 'pagado',
+    cuentaPorPagar: { montoTotal: total, montoPagado: total, estado: 'pagado', saldo: 0 },
+    cheques: [cheque],
+    abonos: [{ monto, fecha: new Date('2026-09-30T04:59:59Z'), referencia: 'cheque # 731 FACT 100', metodoPagoId: 'ch' }],
+  };
+}
+
+async function corteCompras(ordenes: ReturnType<typeof ordenLiquidada>[], hasta = '2026-09-30') {
+  const empty = { findMany: async () => [] };
+  const db: any = {
+    balanceClasificacion: empty, proforma: empty, proyecto: { ...empty, groupBy: async () => [] },
+    proyectoFase: empty, ingreso: empty, abonoProforma: empty, gasto: empty, nominaRegistro: empty, egreso: empty,
+    ordenCompra: { findMany: async () => ordenes },
+    abonoCompra: { findMany: async () => ordenes.flatMap(o => o.abonos.map(a => ({ ...a, ordenCompra: o }))) },
+  };
+  return balancesForDisplay(await getBalancesReportData(db, balancePeriod('2026-01-01', hasta)));
+}
+
+test('separa el redondeo de compras cerradas solo desde el abono en Ecuador y conserva caja y devengados', async () => {
+  const a = ordenLiquidada(80.32749999999999, 80.32);
+  const b = ordenLiquidada(47.4375, 47.43);
+  b.cheques.push({ ...b.cheques[0], metodoPagoId: 'otra' });
+  const ordenes = [a, b, ordenLiquidada(103.50, 103.50)];
+  const original = structuredClone(ordenes);
+  const antes = await corteCompras(ordenes, '2026-09-28');
+  assert.deepEqual(antes.cuentasPorPagar.JUL, { total: 231.27, pagado: 0, pendiente: 231.27 });
+  assert.equal(antes.comprasDetalle.comprasPagadas, 0);
+  const despues = await corteCompras(ordenes, '2026-09-29');
+  assert.deepEqual(despues.cuentasPorPagar.JUL, { total: 231.27, pagado: 231.25, pendiente: 0, redondeo: 0.02 });
+  assert.equal(despues.egresos.porTipo['Compras (OC)'], 231.25);
+  assert.equal(despues.gastosDevengados.porTipo['Compras (OC)'], 231.27);
+  assert.equal(despues.comprasDetalle.excesoCompras, 0);
+  assert.deepEqual(ordenes, original);
+});
+
+test('no condona centavos reales ni aplica redondeo sin un pago y cheque acreditados', async () => {
+  const base = ordenLiquidada(47.4375, 47.43);
+  const pago = base.abonos[0], cuenta = base.cuentaPorPagar, cheque = base.cheques[0];
+  for (const caso of [
+    ordenLiquidada(47.44, 47.43),
+    ordenLiquidada(47.4399, 47.43),
+    { ...base, estadoPago: 'parcial' },
+    { ...base, cuentaPorPagar: { ...cuenta, estado: 'pendiente' } },
+    { ...base, cuentaPorPagar: { ...cuenta, saldo: 0.01 } },
+    { ...base, cuentaPorPagar: { ...cuenta, montoPagado: 47.43 } },
+    { ...base, abonos: [{ ...pago, referencia: 'Transferencia 731' }] },
+    { ...base, cheques: [] },
+    { ...base, cheques: [{ ...cheque, procesado: false }] },
+    { ...base, cheques: [{ ...cheque, estado: 'CANCELADO' }] },
+    { ...base, cheques: [{ ...cheque, numeroCheque: '7310' }] },
+    { ...base, cheques: [{ ...cheque, metodoPagoId: 'otra' }] },
+    { ...base, cheques: [{ ...cheque, monto: 47.44 }] },
+    { ...base, abonos: [pago, { ...pago, fecha: new Date('2026-10-01') }] },
+  ]) {
+    const reporte = await corteCompras([caso]);
+    assert.deepEqual(reporte.cuentasPorPagar.JUL, { total: 47.44, pagado: 47.43, pendiente: 0.01 });
+  }
+  const mixto = await corteCompras([base, ordenLiquidada(47.44, 47.43)]);
+  assert.deepEqual(mixto.cuentasPorPagar.JUL, { total: 94.88, pagado: 94.86, pendiente: 0.01, redondeo: 0.01 });
+  const anulada = await corteCompras([{ ...base, estado: 'anulada', cuentaPorPagar: { ...cuenta, saldo: 0.01 } }]);
+  assert.deepEqual(anulada.cuentasPorPagar.JUL, { total: 0.01, pagado: 0, pendiente: 0.01 });
+});
+
 test('payroll cash flow follows payment date and only advances count as cash expenses',async()=>{
   const empty={findMany:async()=>[]};
   const db:any={balanceClasificacion:empty,proforma:empty,proyecto:{...empty,groupBy:async()=>[]},proyectoFase:empty,ingreso:empty,abonoProforma:empty,gasto:empty,ordenCompra:empty,abonoCompra:empty,

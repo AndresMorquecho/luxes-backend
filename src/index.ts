@@ -361,7 +361,7 @@ async function bootstrap() {
   });
 
   app.get(['/health', '/api/health'], (_req, res) => {
-    res.json({ status: 'ok', service: 'luxes-backend', features: { safeEmployeeArchive: 2, payrollReconciliation: 2, dashboardPayroll: 1, balancePresentation: 2, automaticChequeMatching: 2, chequePaymentProtection: 1, chequeCash: 2, sharedPacifico: 0 } });
+    res.json({ status: 'ok', service: 'luxes-backend', features: { safeEmployeeArchive: 2, payrollReconciliation: 2, dashboardPayroll: 1, balancePresentation: 2, automaticChequeMatching: 2, chequePaymentProtection: 1, purchaseRounding: 1, chequeCash: 2, sharedPacifico: 0 } });
   });
 
   // Archivos de proyecto (diseño / evidencias): público, sin JWT — <img> no envía Authorization
