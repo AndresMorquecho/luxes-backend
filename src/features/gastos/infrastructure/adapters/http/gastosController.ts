@@ -1,5 +1,3 @@
-import { cuentaDe, pacifico } from '../../../../../shared/utils/cuentaBancaria.js';
-import { cierrePorCuenta, itemPorCuenta } from '../../../application/cierrePorCuenta.js';
 import { gastosConciliadosEnCompras } from '../../../application/cashCheques.js';
 import { dashboardCash, previousPeriod } from '../../../application/dashboardCash.js';
 import { balancePeriod, paymentInPeriod, roundMoney } from '../../../application/balanceRules.js';
@@ -650,17 +648,18 @@ export class GastosController {
 
       // 3. Consolidar por métodos de pago
       const metodosDetalleList = metodosPagoAll.map(m => {
-        const saldoInicial = saldosInicialesMap[m.id] || 0;
-        const ingreso = ingresosDetalle[m.id]?.total || 0;
-        const egreso = egresosDetalle[m.id]?.total || 0;
+        const saldoInicial = roundMoney(saldosInicialesMap[m.id] || 0);
+        const ingreso = roundMoney(ingresosDetalle[m.id]?.total || 0);
+        const egreso = roundMoney(egresosDetalle[m.id]?.total || 0);
+        const saldoFinal = roundMoney(saldoInicial + ingreso - egreso);
         return {
           metodoPagoId: m.id,
           nombre: m.nombre,
           saldoInicial: saldoInicial,
           ingresos: ingreso,
           egresos: egreso,
-          balance: saldoInicial + ingreso - egreso,
-          saldoFinal: saldoInicial + ingreso - egreso,
+          balance: saldoFinal,
+          saldoFinal,
         };
       });
 
@@ -869,7 +868,7 @@ export class GastosController {
         totalIngresos,
         totalEgresos,
         balance: totalIngresos - totalEgresos,
-        metodosDetalle: cierrePorCuenta(metodosDetalleList),
+        metodosDetalle: metodosDetalleList,
         ingresosConteo: itemsIngresosList.length,
         egresosConteo: itemsEgresosList.length,
 
@@ -878,7 +877,7 @@ export class GastosController {
           abonosIniciales: abonosInicialesSum,
           abonosPosteriores: abonosPosterioresSum,
           otrosIngresos: ingresosManualesSum,
-          items: itemsIngresosList.map(itemPorCuenta),
+          items: itemsIngresosList,
         },
 
         // Secciones de Egresos
@@ -887,7 +886,7 @@ export class GastosController {
           gastosAuto: egresosAutoSum,
           gastosCompras: egresosComprasSum,
           gastosPagos: egresosPagosSum,
-          items: itemsEgresosList.map(itemPorCuenta),
+          items: itemsEgresosList,
         },
 
         // Detalle por Usuario
@@ -992,10 +991,12 @@ export class GastosController {
 
   async listMovimientos(req: Request, res: Response): Promise<Response> {
     try {
-      const { desde, hasta, tipo, metodoPagoId, cuentaId } = req.query;
-      if (cuentaId && (metodoPagoId || cuentaId !== pacifico.corriente)) {
-        return res.status(400).json({ success: false, error: { message: 'Selecciona una cuenta compartida válida o un método.' } });
+      // Una pestaña anterior podría pedir el filtro agrupado. Evitar que
+      // reciba todo el libro como si perteneciera a un solo método.
+      if (req.query.cuentaId) {
+        return res.status(400).json({ success: false, error: { message: 'Actualiza la página y elige Corriente o Cheques.' } });
       }
+      const { desde, hasta, tipo, metodoPagoId } = req.query;
 
       // Default: últimos 30 días
       let desdeStr = desde ? String(desde).split('T')[0] : '';
@@ -1012,7 +1013,7 @@ export class GastosController {
 
       const data = await prisma.$transaction(async tx => {
         await tx.$executeRaw`SET TRANSACTION READ ONLY`;
-        return this.movimientosCaja(tx, desdeStr, hastaStr, tipo, metodoPagoId, cuentaId);
+        return this.movimientosCaja(tx, desdeStr, hastaStr, tipo, metodoPagoId);
       }, { isolationLevel: 'RepeatableRead', timeout: 30000 });
       return res.status(200).json({ success: true, data });
     } catch (error) {
@@ -1023,11 +1024,8 @@ export class GastosController {
 
   private async movimientosCaja(
     db: Prisma.TransactionClient, desdeStr: string, hastaStr: string, tipo: Request['query']['tipo'],
-    metodoPagoId: Request['query']['metodoPagoId'], cuentaId?: Request['query']['cuentaId'],
+    metodoPagoId: Request['query']['metodoPagoId'],
   ) {
-      const metodos: string[] = cuentaId === pacifico.corriente
-        ? [pacifico.corriente, pacifico.cheques] : metodoPagoId ? [String(metodoPagoId)] : [];
-      const filtro = metodos.length ? { in: metodos } : undefined;
       const { gte, lte } = buildEcuadorQueryRange(desdeStr, hastaStr);
 
       const isInRange = (itemDate?: Date | string | null) => {
@@ -1078,7 +1076,7 @@ export class GastosController {
         const whereIngreso: any = {
           fecha: { gte, lte },
         };
-        if (filtro) whereIngreso.metodoPagoId = filtro;
+        if (metodoPagoId) whereIngreso.metodoPagoId = String(metodoPagoId);
 
         const abonosProforma = await db.abonoProforma.findMany({
           where: whereIngreso,
@@ -1120,7 +1118,7 @@ export class GastosController {
         const whereIngresoManual: any = {
           fecha: { gte, lte },
         };
-        if (filtro) whereIngresoManual.metodoPagoId = filtro;
+        if (metodoPagoId) whereIngresoManual.metodoPagoId = String(metodoPagoId);
 
         const ingresosManuales = await db.ingreso.findMany({
           where: whereIngresoManual,
@@ -1165,10 +1163,10 @@ export class GastosController {
         fecha: { gte, lte },
       };
       
-      if (filtro) {
+      if (metodoPagoId) {
         whereTransferencia.OR = [
-          { origenMetodoId: filtro },
-          { destinoMetodoId: filtro },
+          { origenMetodoId: String(metodoPagoId) },
+          { destinoMetodoId: String(metodoPagoId) },
         ];
       }
 
@@ -1190,9 +1188,9 @@ export class GastosController {
           combinedFecha.setUTCHours(timeRef.getUTCHours(), timeRef.getUTCMinutes(), timeRef.getUTCSeconds(), timeRef.getUTCMilliseconds());
         }
 
-        if (filtro) {
-          const isOrigin = metodos.includes(t.origenMetodoId);
-          const isDest = metodos.includes(t.destinoMetodoId);
+        if (metodoPagoId) {
+          const isOrigin = t.origenMetodoId === String(metodoPagoId);
+          const isDest = t.destinoMetodoId === String(metodoPagoId);
           
           if (isOrigin && (!tipo || tipo === 'todos' || tipo === 'egreso')) {
             movimientos.push({
@@ -1273,7 +1271,7 @@ export class GastosController {
         const whereGasto: Prisma.GastoWhereInput = {
           fecha: periodo.calendar, id: { notIn: omitidos },
         };
-        if (filtro) whereGasto.metodoPagoId = filtro;
+        if (metodoPagoId) whereGasto.metodoPagoId = String(metodoPagoId);
 
         const gastos = await db.gasto.findMany({
           where: whereGasto,
@@ -1319,7 +1317,7 @@ export class GastosController {
         const whereAbono: any = {
           fecha: { gte, lte },
         };
-        if (filtro) whereAbono.metodoPagoId = filtro;
+        if (metodoPagoId) whereAbono.metodoPagoId = String(metodoPagoId);
 
         const abonosCompra = await db.abonoCompra.findMany({
           where: whereAbono,
@@ -1371,7 +1369,7 @@ export class GastosController {
 
         // 3.5 EGRESOS — Anticipos y Nomina
         // Los anticipos sin método aparecen solo en la vista general.
-        const anticipos = filtro ? [] : await db.egreso.findMany({
+        const anticipos = metodoPagoId ? [] : await db.egreso.findMany({
           where: {
             tipo: 'ANTICIPO',
             fecha: { gte, lte }
@@ -1402,7 +1400,7 @@ export class GastosController {
         }
 
         // 4. EGRESOS — Saldos pendientes de órdenes de compra (compromiso, no caja)
-        if (!filtro) {
+        if (!metodoPagoId) {
           const cxpPendientes = await db.cuentaPorPagar.findMany({
             where: {
               saldo: { gt: 0.01 },
@@ -2164,8 +2162,8 @@ export class GastosController {
         return res.status(400).json({ success: false, error: { code: 'VALIDATION_ERROR', message: 'Cuenta origen, cuenta destino, monto y fecha son requeridos' } });
       }
 
-      if (cuentaDe(String(b.origenMetodoId)) === cuentaDe(String(b.destinoMetodoId))) {
-        return res.status(400).json({ success: false, error: { code: 'VALIDATION_ERROR', message: 'El origen y el destino deben ser cuentas distintas. Corriente y Cheques del Pacífico comparten saldo.' } });
+      if (b.origenMetodoId === b.destinoMetodoId) {
+        return res.status(400).json({ success: false, error: { code: 'VALIDATION_ERROR', message: 'La cuenta origen y destino deben ser diferentes' } });
       }
 
       if (Number(b.monto) <= 0) {

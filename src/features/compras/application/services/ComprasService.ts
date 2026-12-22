@@ -1,4 +1,3 @@
-import { esPacificoCompartido } from '../../../../shared/utils/cuentaBancaria.js';
 import { fechaDeCobro } from '../../../../shared/utils/cheque.js';
 import type { RecepcionInput, AnulacionInput } from '../../domain/types/CompraLifecycle.js';
 import type {
@@ -309,17 +308,10 @@ export class ComprasService {
   }
 
   async updateMetodoPago(id: string, data: { nombre?: string; descripcion?: string; activo?: boolean; tipo?: string }): Promise<MetodoPagoData> {
-    if (esPacificoCompartido(id) && data.tipo !== undefined && data.tipo !== 'BANCO') {
-      throw new Error('Los métodos vinculados a la cuenta del Pacífico deben ser bancarios.');
-    }
     return this.repo.updateMetodoPago(id, data);
   }
 
   async deleteMetodoPago(id: string): Promise<void> {
-    if (esPacificoCompartido(id)) {
-      throw Object.assign(new Error('Este método comparte una cuenta bancaria. Puedes desactivarlo para conservar el historial.'),
-        { code: 'CUENTA_VINCULADA' });
-    }
     return this.repo.deleteMetodoPago(id);
   }
 

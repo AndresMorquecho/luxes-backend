@@ -137,7 +137,7 @@ test('concilia en caja, movimientos y saldos, incluso en otro mes y con dos mét
   assert.deepEqual(await db.cierreCaja.findUnique({ where: { id: guardado.id } }), fila);
 });
 
-test('Pacífico consolida saldo, conserva los métodos del cheque y solo transfiere a otra cuenta', async t => {
+test('Pacífico separa los saldos y permite transferencias sin duplicar el cheque entre métodos', async t => {
   const { pacifico } = await import('../../shared/utils/cuentaBancaria.js');
   const { ComprasService } = await import('../../features/compras/application/services/ComprasService.js');
   const { ComprasController } = await import('../../features/compras/infrastructure/adapters/http/comprasController.js');
@@ -154,7 +154,7 @@ test('Pacífico consolida saldo, conserva los métodos del cheque y solo transfi
   const dia = '2097-03-02';
   const fecha = new Date(dia);
   const query = { desde: dia, hasta: dia };
-  // Los nombres del catálogo pueden cambiar sin romper el vínculo.
+  // Nombres distintos para probar la identificación de cheques por los métodos originales.
   await db.metodoPago.createMany({ data: ids.map((id, i) => ({ id, tipo: 'BANCO', nombre: ref + ' ' + i })) });
   const cierres: string[] = [];
   const transferencias = [ref];
@@ -189,43 +189,51 @@ test('Pacífico consolida saldo, conserva los métodos del cheque y solo transfi
   const enviar = (origenMetodoId: string, destinoMetodoId: string, status: number) => consultar('createTransferencia', {
     origenMetodoId, destinoMetodoId, monto: 10, fecha: dia,
   }, status);
-  assert.equal((await enviar(corriente, cheques, 400)).code, 'VALIDATION_ERROR');
-  assert.equal((await enviar(cheques, corriente, 400)).code, 'VALIDATION_ERROR');
-  assert.equal(await db.transferencia.count({ where: { origenMetodoId: { in: ids } } }), 1);
+  assert.equal((await enviar(corriente, corriente, 400)).code, 'VALIDATION_ERROR');
+  transferencias.push((await enviar(corriente, cheques, 201)).id);
   transferencias.push((await enviar(corriente, ahorro, 201)).id);
   const res = { json: (j: any) => j.data.filter((m: any) => ids.includes(m.id)) } as Response;
   const api = async (saldos?: string) => await compras.listMetodosPago({ query: { ...query, saldos } } as unknown as Request, res) as any;
-  const banco = await api('cuenta');
+  const banco = await api();
+  // Las pestañas anteriores también deben recibir los saldos individuales.
+  assert.deepEqual(await api('cuenta'), banco);
   const fila = (id: string) => banco.find((m: any) => m.id === id);
-  for (const id of [corriente, cheques]) {
-    assert.equal(fila(id).cuentaId, corriente);
-    assert.equal(fila(id).saldoActual, 50);
-  }
+  assert.equal(fila(corriente).saldoActual, 89.82);
+  assert.equal(fila(cheques).saldoActual, -39.82);
   assert.equal(fila(ahorro).saldoActual, 10);
   assert.equal(fila(cheques).egresosPeriod, 50);
-  assert.equal(fila(corriente).egresosPeriod, 10.77);
-  assert.equal((await api()).reduce((s: number, m: any) => s + Math.round(m.saldoActual * 100), 0), 6000);
-  const agrupado = await consultar('listMovimientos', { ...query, cuentaId: corriente });
-  assert.equal(agrupado.kpi.balance, 50);
-  assert.equal(agrupado.movimientos.length, 6);
-  assert.equal((await consultar('listMovimientos', { ...query, metodoPagoId: cheques })).movimientos.length, 2);
-  assert.equal((await consultar('listMovimientos', { ...query, cuentaId: corriente, tipo: 'egreso' })).movimientos.length, 4);
-  await consultar('listMovimientos', { ...query, cuentaId: ahorro }, 400);
+  assert.equal(fila(corriente).egresosPeriod, 20.77);
+  assert.equal(banco.reduce((s: number, m: any) => s + Math.round(m.saldoActual * 100), 0), 6000);
+  await consultar('listMovimientos', { ...query, cuentaId: corriente }, 400);
+  const movCC = await consultar('listMovimientos', { ...query, metodoPagoId: corriente });
+  const movCh = await consultar('listMovimientos', { ...query, metodoPagoId: cheques });
+  assert.equal(movCC.kpi.balance, 89.82);
+  assert.equal(movCh.kpi.balance, -39.82);
+  assert.equal(movCC.movimientos.some((m: any) => m.gastoId === manual.id), false);
+  assert.equal(movCh.movimientos.filter((m: any) => m.abonoId === abono.id).length, 1);
   const preview = await consultar('previewCierre', query);
+  const antiguo = confirmar(preview);
+  antiguo.metodosDetalle.metodos = antiguo.metodosDetalle.metodos.filter((m: any) => m.metodoPagoId !== cheques);
+  assert.equal((await consultar('saveCierre', antiguo, 409)).code, 'CIERRE_DESACTUALIZADO');
   const guardado = await consultar('saveCierre', confirmar(preview), 201);
   cierres.push(guardado.id);
   const detalle = JSON.parse(guardado.metodosDetalle);
   const filas = detalle.metodos.filter((m: any) => [corriente, cheques].includes(m.metodoPagoId));
-  assert.equal(filas.length, 1);
-  assert.equal(filas[0].saldoFinal, 50);
-  const item = detalle.seccionEgresos.items.find((m: any) => m.id === abono.id);
-  assert.equal(item.metodoPagoId, corriente);
-  assert.equal(item.metodoPagoOriginalId, cheques);
-  assert.equal(item.metodoPagoNombre, fila(cheques).nombre);
-  await assert.rejects(service.updateMetodoPago(cheques, { tipo: 'EFECTIVO' }), /bancarios/);
-  await assert.rejects(service.deleteMetodoPago(corriente), /comparte/);
-  await service.updateMetodoPago(cheques, { activo: false });
-  assert.equal((await api('cuenta')).find((m: any) => m.id === corriente).saldoActual, 50);
+  assert.equal(filas.length, 2);
+  for (const id of [corriente, cheques]) {
+    const filaCierre = filas.find((m: any) => m.metodoPagoId === id);
+    assert.equal(filaCierre.saldoFinal, fila(id).saldoActual);
+    assert.equal(filaCierre.egresos, fila(id).egresosPeriod);
+  }
+  const items = detalle.seccionEgresos.items;
+  assert.equal(items.some((m: any) => m.id === manual.id), false);
+  assert.equal(items.filter((m: any) => m.id === abono.id).length, 1);
+  assert.equal(items.find((m: any) => m.id === abono.id).metodoPagoId, cheques);
+  const siguiente = await consultar('previewCierre', { desde: '2097-03-03', hasta: '2097-03-03' });
+  for (const id of [corriente, cheques]) {
+    const arrastre = siguiente.metodosDetalle.find((m: any) => m.metodoPagoId === id);
+    assert.equal(arrastre.saldoInicial, fila(id).saldoActual);
+  }
   assert.deepEqual(await db.gasto.findUnique({ where: { id: ref } }), manual);
   assert.deepEqual(await db.abonoCompra.findUnique({ where: { id: abono.id } }), abono);
   assert.deepEqual(await db.transferencia.findUnique({ where: { id: ref } }), interna);
